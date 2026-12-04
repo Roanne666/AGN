@@ -5,6 +5,7 @@
 用法:
     python scripts/radar.py fetch --days 7
     python scripts/radar.py render --scored data/scored.json
+    python scripts/radar.py trend --last 12
 """
 
 import argparse
@@ -302,18 +303,30 @@ def db_connect():
     cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
     if "kind" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN kind TEXT DEFAULT ''")
+    # 每日评分留档：日报 md 会被覆盖，分数只有进表才谈得上趋势
+    conn.execute("""CREATE TABLE IF NOT EXISTS scores(
+        day TEXT, id TEXT, topic TEXT, source TEXT,
+        r INTEGER, a INTEGER, n INTEGER, weight INTEGER, total INTEGER,
+        tier TEXT, title TEXT, PRIMARY KEY(day, id))""")
     conn.commit()
     return conn
 
 
 def is_seen(conn, key, tkey, days=45):
-    row = conn.execute("SELECT 1 FROM items WHERE id=? LIMIT 1", (key,)).fetchone()
+    """只有「已渲染进日报」的条目才算看过。
+
+    抓取时就落库去重会让「抓了但会话中断没出报」的条目永久消失，
+    所以这里以 pushed_at 为准；pushed_at 由 render 写入。
+    """
+    row = conn.execute(
+        "SELECT 1 FROM items WHERE id=? AND pushed_at IS NOT NULL LIMIT 1",
+        (key,)).fetchone()
     if row:
         return True
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
     return conn.execute(
-        "SELECT 1 FROM items WHERE title_key=? AND first_seen>? LIMIT 1",
-        (tkey, cutoff)).fetchone() is not None
+        "SELECT 1 FROM items WHERE title_key=? AND pushed_at IS NOT NULL"
+        " AND first_seen>? LIMIT 1", (tkey, cutoff)).fetchone() is not None
 
 
 # ---------------------------------------------------------------- fetch
@@ -341,7 +354,8 @@ def cmd_fetch(args):
         except Exception as exc:
             print("  [失败] %-18s %s" % (src["name"], exc))
             errors.append({"source": src["name"], "error": str(exc)})
-            stats.append({"source": src["name"], "count": 0, "error": str(exc)})
+            stats.append({"source": src["name"], "fetched": 0, "new": 0,
+                          "error": str(exc)})
             continue
 
         got = 0
@@ -380,8 +394,8 @@ def cmd_fetch(args):
                 (key, tkey, title, canon_url(it["url"]), it["source"], it["lang"],
                  it["weight"], it["published"], now.isoformat(timespec="seconds"), ""))
         conn.commit()
-        stats.append({"source": src["name"], "count": got})
-        print("  %-18s 抓到 %3d 条，保留 %3d 条" % (src["name"], len(items), got))
+        stats.append({"source": src["name"], "fetched": len(items), "new": got})
+        print("  %-18s 抓到 %3d 条，新增 %3d 条" % (src["name"], len(items), got))
 
     # 手动入库（inbox）：你随手存下来的链接，下次 fetch 自动带上
     if os.path.exists(INBOX):
@@ -419,7 +433,7 @@ def cmd_fetch(args):
         conn.commit()
         if n_manual:
             print("  %-18s 手动入库 %d 条" % ("inbox", n_manual))
-            stats.append({"source": "inbox", "count": n_manual})
+            stats.append({"source": "inbox", "fetched": n_manual, "new": n_manual})
 
     # 源健康：连续 0 条或报错的源，下一期日报会提示
     health_path = os.path.join(ROOT, "data", "health.json")
@@ -429,6 +443,8 @@ def cmd_fetch(args):
             health = json.load(open(health_path, encoding="utf-8"))
         except Exception:
             health = {}
+    # 源健康看的是「抓到几条」，不是「新增几条」：
+    # 第二次跑同一天时新增必然为 0，但源是健康的，不能算故障。
     for s in stats:
         name = s["source"]
         if name == "inbox":
@@ -436,7 +452,7 @@ def cmd_fetch(args):
         h = health.get(name) or {"zero_streak": 0, "last_ok": "", "last_error": ""}
         if s.get("error"):
             h["last_error"] = str(s["error"])[:150]
-        elif s["count"] == 0:
+        elif not s.get("fetched"):
             h["zero_streak"] = int(h.get("zero_streak", 0)) + 1
         else:
             h["zero_streak"] = 0
@@ -493,14 +509,18 @@ def fetch_readme(repo):
 
 
 def extract_links(md):
-    """抽出 README 里的所有外链。awesome 列表的新条目就是新链接。"""
+    """抽出 README 里的所有外链。awesome 列表的新条目就是新链接。
+
+    存进基线的 URL 去掉协议并做 canon_url 归一，否则仓库把 http 改成 https、
+    或给链接补个尾斜杠，就会被误判成「新增」。
+    """
     urls = set()
     for line in md.splitlines():
         for m in re.finditer(r"https?://[^\s\)\]\"'<>]+", line):
             u = m.group(0).rstrip(".,;:)")
             if any(re.search(b, u) for b in BADGE_HOSTS):
                 continue
-            urls.add(u)
+            urls.add(re.sub(r"^https?://", "", canon_url(u)))
     return urls
 
 
@@ -586,8 +606,12 @@ def cmd_add(args):
 # ---------------------------------------------------------------- render
 
 def total_score(entry, weight):
-    return 2 * int(entry.get("r", 0)) + 2 * int(entry.get("a", 0)) \
-        + int(entry.get("n", 0)) + int(weight)
+    """总分为「可操作性 ×2 + 新颖度 + 来源权重」。
+
+    相关性 r 只作门槛（r=0 丢弃、聚合站 r<2 丢弃），不计分：
+    实际打分中凡通过筛选的条目 r 恒为 2–3，计入总分等于给所有条目加同一个常数。
+    """
+    return 2 * int(entry.get("a", 0)) + int(entry.get("n", 0)) + int(weight)
 
 
 def cmd_render(args):
@@ -622,24 +646,37 @@ def cmd_render(args):
             continue
         d = parse_date(published)
         published = d.strftime("%Y-%m-%d") if d else published
+        if int(e.get("r", 0)) <= 0:
+            continue  # 只蹭 AI 词，不进结果
         total = total_score(e, weight)
         # 聚合站（weight 0）的弱相关条目直接丢弃
-        rule = int(weight) <= 0 and int(e.get("r", 0)) < 2
-        if rule:
+        if int(weight) <= 0 and int(e.get("r", 0)) < 2:
             continue
         items.append({"title": title, "url": url, "source": source,
                       "published": published, "topic": e.get("topic", "tech"),
                       "summary": e.get("summary", ""), "why": e.get("why", ""),
                       "total": total, "id": e.get("id"),
+                      "r": int(e.get("r", 0)), "a": int(e.get("a", 0)),
+                      "n": int(e.get("n", 0)), "weight": int(weight),
                       "kind": kind or e.get("kind", "")})
 
     items.sort(key=lambda x: -x["total"])
     backlog = [x for x in items if x["kind"] == "backlog"]
     items = [x for x in items if x["kind"] != "backlog"]
-    must = [x for x in items if x["total"] >= args.must]
-    rest = [x for x in items if x["total"] < args.must]
+    # 必看只收一手/行业源：聚合站与手动渠道（weight 0）最高到分类列表
+    must, rest = [], []
+    for x in items:
+        if x["total"] >= args.must and x["weight"] >= 1:
+            must.append(x)
+        else:
+            rest.append(x)
     mid = [x for x in rest if x["total"] >= args.mid]
     brief = [x for x in rest if x["total"] < args.mid]
+
+    for group, tier in ((must, "must"), (mid, "mid"),
+                        (brief, "brief"), (backlog, "backlog")):
+        for x in group:
+            x["tier"] = tier
 
     meta = {}
     if os.path.exists(LAST_FETCH):
@@ -728,7 +765,7 @@ def cmd_render(args):
                 if v.get("last_error"):
                     lines.append("- **%s** 抓取失败：%s" % (k, v["last_error"]))
                 else:
-                    lines.append("- **%s** 连续 %d 次 0 条，可能改版或停更（上次有内容：%s）"
+                    lines.append("- **%s** 连续 %d 次抓到 0 条，可能改版或停更（上次有内容：%s）"
                                  % (k, int(v.get("zero_streak", 0)), v.get("last_ok") or "未知"))
             lines.append("")
 
@@ -738,13 +775,52 @@ def cmd_render(args):
         fh.write("\n".join(lines))
 
     now = datetime.now().isoformat(timespec="seconds")
-    for x in items:
-        if x["id"]:
-            conn.execute("UPDATE items SET pushed_at=? WHERE id=?", (now, x["id"]))
+    for x in items + backlog:
+        sid = x["id"] or item_id(x["url"], x["title"])
+        # 直接追加进 scored.json 的条目（B站/小红书）在 items 里没有行，先补一行再标记
+        conn.execute(
+            "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,"
+            "published,first_seen,kind) VALUES(?,?,?,?,?,?,?,?,?,'')",
+            (sid, title_key(x["title"]), x["title"], x["url"], x["source"],
+             "zh", x["weight"], x["published"], now))
+        conn.execute("UPDATE items SET pushed_at=? WHERE id=?", (now, sid))
+    # 每日评分留档：md 会被下次覆盖，趋势只能靠这张表
+    conn.executemany(
+        "INSERT OR REPLACE INTO scores"
+        "(day,id,topic,source,r,a,n,weight,total,tier,title)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        [(day, x["id"] or item_id(x["url"], x["title"]), x["topic"], x["source"],
+          x["r"], x["a"], x["n"], x["weight"], x["total"], x["tier"], x["title"])
+         for x in items + backlog])
     conn.commit()
 
     print("日报已生成: %s" % path)
     print("必看 %d / 分类 %d / 速览 %d" % (len(must), len(mid), len(brief)))
+
+
+# ---------------------------------------------------------------- trend
+
+def cmd_trend(args):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT day,"
+        " SUM(tier='must'), SUM(tier='mid'), SUM(tier='brief'), SUM(tier='backlog'),"
+        " COUNT(*), SUM(topic='tech'), SUM(topic='practice'), SUM(topic='biz'),"
+        " ROUND(AVG(total), 1)"
+        " FROM scores GROUP BY day ORDER BY day DESC LIMIT ?",
+        (args.last,)).fetchall()
+    if not rows:
+        print("还没有评分记录，先跑一次 render")
+        return
+    print("%-11s %4s %4s %5s %5s %5s %5s %8s %4s %5s"
+          % ("date", "must", "mid", "brief", "back", "total",
+             "tech", "practice", "biz", "avg"))
+    for r in reversed(rows):
+        day, must, mid, brief, back, total, tech, practice, biz, avg = r
+        print("%-11s %4d %4d %5d %5d %5d %5d %8d %4d %5s"
+              % (day, must or 0, mid or 0, brief or 0, back or 0, total or 0,
+                 tech or 0, practice or 0, biz or 0,
+                 avg if avg is not None else "-"))
 
 
 # ---------------------------------------------------------------- main
@@ -774,9 +850,13 @@ def main():
     r.add_argument("--scored", default=os.path.join(ROOT, "data", "scored.json"))
     r.add_argument("--out", default=None)
     r.add_argument("--date", default=None)
-    r.add_argument("--must", type=int, default=13, help="必看门槛")
-    r.add_argument("--mid", type=int, default=9, help="进分类列表门槛")
+    r.add_argument("--must", type=int, default=7, help="必看门槛（满分 11）")
+    r.add_argument("--mid", type=int, default=5, help="进分类列表门槛")
     r.set_defaults(func=cmd_render)
+
+    t = sub.add_parser("trend", help="看历史评分趋势")
+    t.add_argument("--last", type=int, default=12, help="最近几期")
+    t.set_defaults(func=cmd_trend)
 
     args = ap.parse_args()
     args.func(args)

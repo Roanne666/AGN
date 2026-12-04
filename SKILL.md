@@ -1,7 +1,7 @@
 ---
 name: ai-game-radar
 description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「这周 AI 游戏有什么新东西」「AI 游戏情报」「游戏 AI 周报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
-version: 1.0.0
+version: 1.1.0
 ---
 
 # AI 游戏雷达
@@ -58,9 +58,9 @@ python scripts/radar.py add "https://www.bilibili.com/video/BVxxxx" --source B�
 python scripts/radar.py fetch --days 7
 ```
 
-会打印每个源抓到/保留的条数，并写出 `data/candidates.jsonl`。把「原始 N 条 → 候选 M 条」这句话记下来，后面日报头部要用。
+会打印每个源「抓到 / 新增」的条数，并写出 `data/candidates.jsonl`。把「原始 N 条 → 候选 M 条」这句话记下来，后面日报头部要用。
 
-如果某个源连续几天保留 0 条，翻一下 `data/last_fetch.json` 里的 `errors`，多半是改版或反爬，告诉用户哪条源挂了，不要自己瞎改选择器。
+如果某个源连续几天**抓到** 0 条，翻一下 `data/last_fetch.json` 里的 `errors`，多半是改版或反爬，告诉用户哪条源挂了，不要自己瞎改选择器。注意区分「抓到 0」和「新增 0」：同一天第二次跑，新增必然是 0，源是好的。
 
 ### 第 2 步：读候选
 
@@ -87,15 +87,20 @@ python scripts/radar.py fetch --days 7
 | `a` 可操作性 | 纯观点 | 有细节但要申请或付费 | 开源可跑、工具可试用、有具体数字 |
 | `n` 新颖度 | 旧闻重炒 | 跟进报道 | 首发或新版本 |
 
-来源权重 `weight` 脚本已给：GitHub / itch.io 2，行业媒体与 HN 1，聚合站（GameVibe）0。聚合站只用来交叉验证，不能靠它抬分。
+来源权重 `weight` 脚本已给：GitHub / itch.io 2，行业媒体与 HN 1，聚合站（GameVibe、B站、Medium）0。聚合站只用来交叉验证，不能靠它抬分。
 
-总分 `total = 2r + 2a + n + weight`，满分 16，脚本自动算。必看门槛 13，分类列表门槛 9。
+总分 `total = 2a + n + weight`，满分 11，脚本自动算。必看门槛 7，分类列表门槛 5。
 
-**硬规则**：`GameVibe`、`Hacker News` 这类二次信源如果 `r < 2`，直接不写进结果。
+**`r` 不计分，只当门槛**：实际打分时凡通过筛选的条目 `r` 几乎恒为 2–3，把它算进总分等于给所有条目加同一个常数，排序会失真。所以 `r` 只用来卡两条线：
+
+**硬规则**：
+- `r = 0`（只蹭 AI 词）直接丢，脚本会拦
+- 必看要求 `weight >= 1`：聚合站和手动渠道（weight 0）最高只到分类列表，脚本会拦
+- `GameVibe`、`Hacker News`、`B站`、`Medium` 这类二次/聚合信源，`r < 2` 直接不写进结果
 
 每条还要写两句中文：
 - `summary`：一句话说清是什么（≤60 字，不要复述标题）
-- `why`：为什么值得看 / 对你的判断有什么影响（≤70 字，只在 `total >= 9` 时写）
+- `why`：为什么值得看 / 对你的判断有什么影响（≤70 字，只在 `total >= 5` 时写）
 
 输出格式（必须是这个结构，`render` 依赖它）：
 
@@ -128,13 +133,23 @@ python scripts/radar.py fetch --days 7
 python scripts/radar.py render --scored data/scored.json
 ```
 
-输出 `out/YYYY-MM-DD.md`，并把入选条目记为已推送（下次跑不会重复出现）。
+输出 `out/YYYY-MM-DD.md`，并把这一期的条目记为已推送（写 `pushed_at`），同时把每条的分数存进 `scores` 表。
+
+去重以「已推送」为准，不是「已抓到」：fetch 跑了但没 render 的条目，下次还会出现在候选里，不会因为一次会话中断就丢掉一整期。反过来，被判不相关的条目也会在 7 天窗口内重复出现一两次，属正常，别当成 bug。
 
 然后**把生成的 Markdown 全文直接输出给用户**，不要只说「已生成」。如果用户要的是文件，再补一句路径。
 
+看趋势：
+
+```bash
+python scripts/radar.py trend --last 12
+```
+
+输出每期的必看/分类/速览条数、tech/practice/biz 分布和平均分。判断某个方向是在升温还是降温，看这一张表，不要靠记忆。
+
 日报末尾可能出现两个自动区块：
 - **补课**：`inbox` 里手动入库的条目，不受时间窗限制，单独成段
-- **源健康**：某源抓取失败或连续 2 次 0 条时自动提示——看到它就去查那个源，不要忽略
+- **源健康**：某源抓取失败或连续 2 次抓到 0 条时自动提示——看到它就去查那个源，不要忽略
 
 ### 第 5 步（可选）：B站 / 小红书
 
@@ -292,8 +307,8 @@ Reddit 的 curl 直连是 403，但 `old.reddit.com` 走浏览器可以读，见
 - `split_title: true` 用来处理 Google 新闻那种「标题 - 媒体名」的格式，会把媒体名挪到摘要开头
 - 综合类站点必须设 `need_game: true`，否则「AI 引擎」「AI 上线」这类词会把无关新闻带进来
 
-**清库重来**：`rm data/radar.db`，下次 fetch 会重新收集。
+**清库重来**：`rm data/radar.db`，下次 fetch 会重新收集。`scores` 表也在这个库里，删掉等于清空趋势。
 
-**重看已处理的内容**：`fetch` 会把抓到的条目记为已处理（打过分的也算），想再捞一遍加 `--ignore-seen`。
+**重看已处理的内容**：`pushed_at` 有值的才算处理过。想连已推送的也重看一遍，加 `--ignore-seen`。
 
 **GameLook 必须用 http**，https 不通。
