@@ -468,7 +468,8 @@ def cmd_fetch(args):
                 "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,published,first_seen,kind)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (key, tkey, title, canon_url(it["url"]), it["source"], it["lang"],
-                 it["weight"], it["published"], now.isoformat(timespec="seconds"), ""))
+                 it["weight"], pub.strftime("%Y-%m-%d") if pub else "",
+                 now.isoformat(timespec="seconds"), ""))
         conn.commit()
         parts = [p for p in PARTIAL_ERRORS if p["source"] == src["name"]]
         errors.extend(parts)
@@ -879,7 +880,9 @@ def cmd_render(args):
     for x in items + backlog:
         sid = x["id"] or item_id(x["url"], x["title"])
         conn.execute("UPDATE items SET pushed_at=? WHERE id=?", (now, sid))
-    # 每日评分留档：md 会被下次覆盖，趋势只能靠这张表
+    # 每日评分留档：md 会被下次覆盖，趋势只能靠这张表。
+    # 同日重跑要先清掉旧行，否则从 scored.json 里删掉的条目会一直留在趋势里。
+    conn.execute("DELETE FROM scores WHERE day=?", (day,))
     conn.executemany(
         "INSERT OR REPLACE INTO scores"
         "(day,id,topic,source,r,a,n,weight,total,tier,title)"

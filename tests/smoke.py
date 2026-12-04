@@ -9,6 +9,7 @@
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -32,6 +33,8 @@ def args(**kw):
 
 
 tmp = tempfile.mkdtemp(prefix="agn-smoke-")
+radar.ROOT = tmp                      # 让 health.json 也落进临时目录
+os.makedirs(os.path.join(tmp, "data"), exist_ok=True)
 radar.DB = os.path.join(tmp, "radar.db")
 radar.OUT_DIR = tmp
 radar.CANDIDATES = os.path.join(tmp, "candidates.jsonl")
@@ -160,6 +163,12 @@ try:
     radar.cmd_render(rargs)
     n = conn.execute("SELECT COUNT(*) FROM scores WHERE day='2026-12-04'").fetchone()[0]
     check("同日重跑不产生重复行", n == 4, n)
+    # 从 scored.json 删掉条目后重跑，scores 里不能残留旧行
+    json.dump({"items": scored["items"][:3]},
+              open(sp, "w", encoding="utf-8"), ensure_ascii=False)
+    radar.cmd_render(rargs)
+    left = conn.execute("SELECT COUNT(*) FROM scores WHERE day='2026-12-04'").fetchone()[0]
+    check("同日重跑清掉已删条目", left == 2, left)
 
     print("[7] trend")
     buf = io.StringIO()
@@ -207,6 +216,29 @@ try:
     check("后缀差异也判重复", radar.is_subscribed("机核GCORES", ["机核"]))
     check("长尾媒体不误伤", not radar.is_subscribed("36氪", ["Game Developer", "触乐", "机核"]))
     check("空署名不误判", not radar.is_subscribed("", ["Game Developer"]))
+
+    print("[10] 抓取入库归一日期")
+    radar.DB = os.path.join(tmp, "fetch.db")
+    json.dump({"sources": [
+        {"name": "TestFeed", "type": "rss", "url": "http://feed.test", "lang": "en",
+         "weight": 1, "filter": False, "need_game": False},
+    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
+    feed = """<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Test item</title><link>https://e.com/1</link>
+<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate><description>d</description></item>
+</channel></rss>""".encode("utf-8")
+    radar.http_get = lambda *a, **k: feed
+    radar.PARTIAL_ERRORS.clear()
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        radar.cmd_fetch(args(days=7, ignore_seen=True, watch=False))
+    conn2 = radar.db_connect()
+    pub = conn2.execute("SELECT published FROM items WHERE url='https://e.com/1'").fetchone()
+    check("入库日期已归一", bool(pub) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", pub[0]) is not None, pub)
+    cand = [json.loads(line) for line in open(radar.CANDIDATES, encoding="utf-8")]
+    check("候选文件同为归一日期",
+          bool(cand) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cand[0]["published"]) is not None,
+          cand[:1])
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
