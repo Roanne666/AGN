@@ -15,9 +15,8 @@ import json
 import os
 import re
 import sqlite3
-import sys
+import subprocess
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -51,6 +50,41 @@ GAME_RE = re.compile(
 
 
 # ---------------------------------------------------------------- 基础工具
+
+# 查询级失败：某个源整体抓到了，但其中一条查询挂了（限流、超时）
+PARTIAL_ERRORS = []
+
+
+def num(value, default=0):
+    """scored.json 是人写的，null / "3" / 空串都可能出现，别让整篇日报崩掉。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+_TOKEN = None
+
+
+def github_token():
+    """优先环境变量，其次复用本机 gh 的登录态；都没有就不带 token。"""
+    global _TOKEN
+    if _TOKEN is None:
+        _TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+        if not _TOKEN:
+            try:
+                out = subprocess.run(["gh", "auth", "token"], capture_output=True,
+                                     text=True, timeout=8)
+                _TOKEN = (out.stdout or "").strip() if out.returncode == 0 else ""
+            except Exception:
+                _TOKEN = ""
+    return _TOKEN
+
+def note_error(source, query, exc):
+    """查询级失败只影响部分覆盖，不能整源判死，但必须留痕。"""
+    PARTIAL_ERRORS.append({"source": source, "query": query, "error": str(exc)})
+    print("    %s 查询失败 %r: %s" % (source, query, exc))
+
 
 def http_get(url, timeout=25, headers=None):
     hdrs = {
@@ -235,7 +269,7 @@ def fetch_hn(src, days):
         try:
             data = json.loads(http_get(url).decode("utf-8", "replace"))
         except Exception as exc:
-            print("    HN 查询失败 %r: %s" % (query, exc))
+            note_error(src["name"], query, exc)
             continue
         for hit in data.get("hits", []):
             title = strip_html(hit.get("title") or "", 200)
@@ -252,14 +286,16 @@ def fetch_hn(src, days):
 def fetch_github(src, days):
     out = []
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    tok = github_token()
+    headers = {"Authorization": "Bearer " + tok} if tok else None
     for query in src.get("queries", []):
         q = "%s pushed:>%s stars:>%d" % (query, since, src.get("min_stars", 60))
         url = ("https://api.github.com/search/repositories?q=%s&sort=updated&per_page=%d"
                % (urllib.parse.quote(q), src.get("per_page", 20)))
         try:
-            data = json.loads(http_get(url).decode("utf-8", "replace"))
+            data = json.loads(http_get(url, headers=headers).decode("utf-8", "replace"))
         except Exception as exc:
-            print("    GitHub 查询失败 %r: %s" % (query, exc))
+            note_error(src["name"], query, exc)
             continue
         for repo in data.get("items", []):
             stars = repo.get("stargazers_count", 0)
@@ -331,6 +367,10 @@ def db_connect():
     cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
     if "kind" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN kind TEXT DEFAULT ''")
+    if "reviewed_at" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN reviewed_at TEXT")
+        # 存量迁移：已经进过日报的，视为已评审
+        conn.execute("UPDATE items SET reviewed_at=pushed_at WHERE pushed_at IS NOT NULL")
     # 每日评分留档：日报 md 会被覆盖，分数只有进表才谈得上趋势
     conn.execute("""CREATE TABLE IF NOT EXISTS scores(
         day TEXT, id TEXT, topic TEXT, source TEXT,
@@ -341,19 +381,20 @@ def db_connect():
 
 
 def is_seen(conn, key, tkey, days=45):
-    """只有「已渲染进日报」的条目才算看过。
+    """只有「评分过」的条目才算看过。
 
-    抓取时就落库去重会让「抓了但会话中断没出报」的条目永久消失，
-    所以这里以 pushed_at 为准；pushed_at 由 render 写入。
+    抓取时就落库去重会让「抓了但会话中断没出报」的条目永久消失，所以以
+    reviewed_at（render 时对 scored.json 里每条都写）为准，而不是抓取时间。
+    被判 r=0 丢弃的条目同样算评审过，不会天天回来重打一遍分。
     """
     row = conn.execute(
-        "SELECT 1 FROM items WHERE id=? AND pushed_at IS NOT NULL LIMIT 1",
+        "SELECT 1 FROM items WHERE id=? AND reviewed_at IS NOT NULL LIMIT 1",
         (key,)).fetchone()
     if row:
         return True
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
     return conn.execute(
-        "SELECT 1 FROM items WHERE title_key=? AND pushed_at IS NOT NULL"
+        "SELECT 1 FROM items WHERE title_key=? AND reviewed_at IS NOT NULL"
         " AND first_seen>? LIMIT 1", (tkey, cutoff)).fetchone() is not None
 
 
@@ -363,6 +404,7 @@ def cmd_fetch(args):
     if getattr(args, "watch", False):
         cmd_watch(args)
         print()
+    PARTIAL_ERRORS.clear()
     sources = json.load(open(CONFIG, encoding="utf-8"))["sources"]
     # 聚合源里如果出现已直连订阅的媒体，说明是重复，直接丢
     subscribed = [s["name"] for s in sources if not s.get("use_outlet")]
@@ -428,11 +470,18 @@ def cmd_fetch(args):
                 (key, tkey, title, canon_url(it["url"]), it["source"], it["lang"],
                  it["weight"], it["published"], now.isoformat(timespec="seconds"), ""))
         conn.commit()
+        parts = [p for p in PARTIAL_ERRORS if p["source"] == src["name"]]
+        errors.extend(parts)
         stats.append({"source": src["name"], "fetched": len(items), "new": got,
-                      "skipped": skipped_sub})
-        print("  %-18s 抓到 %3d 条，新增 %3d 条%s"
-              % (src["name"], len(items), got,
-                 "，跳过已订阅 %d 条" % skipped_sub if skipped_sub else ""))
+                      "skipped": skipped_sub,
+                      "query_errors": len(parts),
+                      "partial": parts[0]["error"][:150] if parts else ""})
+        tail = ""
+        if skipped_sub:
+            tail += "，跳过已订阅 %d 条" % skipped_sub
+        if parts:
+            tail += "，%d 条查询失败" % len(parts)
+        print("  %-18s 抓到 %3d 条，新增 %3d 条%s" % (src["name"], len(items), got, tail))
 
     # 手动入库（inbox）：你随手存下来的链接，下次 fetch 自动带上
     if os.path.exists(INBOX):
@@ -489,6 +538,8 @@ def cmd_fetch(args):
         h = health.get(name) or {"zero_streak": 0, "last_ok": "", "last_error": ""}
         if s.get("error"):
             h["last_error"] = str(s["error"])[:150]
+        elif s.get("query_errors"):
+            h["last_error"] = "部分查询失败：%s" % (s.get("partial") or "")
         elif not s.get("fetched"):
             h["zero_streak"] = int(h.get("zero_streak", 0)) + 1
         else:
@@ -648,7 +699,7 @@ def total_score(entry, weight):
     相关性 r 只作门槛（r=0 丢弃、聚合站 r<2 丢弃），不计分：
     实际打分中凡通过筛选的条目 r 恒为 2–3，计入总分等于给所有条目加同一个常数。
     """
-    return 2 * int(entry.get("a", 0)) + int(entry.get("n", 0)) + int(weight)
+    return 2 * num(entry.get("a")) + num(entry.get("n")) + num(weight)
 
 
 def cmd_render(args):
@@ -667,6 +718,7 @@ def cmd_render(args):
         pass
 
     items = []
+    reviewed = {}  # 所有被打过分（含被丢弃）的条目，render 后统一标记
     for e in entries:
         row = rows.get(e.get("id"))
         if row:
@@ -683,18 +735,22 @@ def cmd_render(args):
             continue
         d = parse_date(published)
         published = d.strftime("%Y-%m-%d") if d else published
-        if int(e.get("r", 0)) <= 0:
+        weight = num(weight)
+        sid = e.get("id") or item_id(url, title)
+        reviewed[sid] = {"title": title, "url": url, "source": source,
+                         "weight": weight, "published": published}
+        if num(e.get("r")) <= 0:
             continue  # 只蹭 AI 词，不进结果
         total = total_score(e, weight)
         # 聚合站（weight 0）的弱相关条目直接丢弃
-        if int(weight) <= 0 and int(e.get("r", 0)) < 2:
+        if weight <= 0 and num(e.get("r")) < 2:
             continue
         items.append({"title": title, "url": url, "source": source,
                       "published": published, "topic": e.get("topic", "tech"),
                       "summary": e.get("summary", ""), "why": e.get("why", ""),
                       "total": total, "id": e.get("id"),
-                      "r": int(e.get("r", 0)), "a": int(e.get("a", 0)),
-                      "n": int(e.get("n", 0)), "weight": int(weight),
+                      "r": num(e.get("r")), "a": num(e.get("a")),
+                      "n": num(e.get("n")), "weight": weight,
                       "kind": kind or e.get("kind", "")})
 
     items.sort(key=lambda x: -x["total"])
@@ -812,14 +868,16 @@ def cmd_render(args):
         fh.write("\n".join(lines))
 
     now = datetime.now().isoformat(timespec="seconds")
-    for x in items + backlog:
-        sid = x["id"] or item_id(x["url"], x["title"])
-        # 直接追加进 scored.json 的条目（B站/小红书）在 items 里没有行，先补一行再标记
+    for sid, rv in reviewed.items():
+        # 直接追加进 scored.json 的条目（B站/小红书）在 items 里没有行，先补一行
         conn.execute(
             "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,"
-            "published,first_seen,kind) VALUES(?,?,?,?,?,?,?,?,?,'')",
-            (sid, title_key(x["title"]), x["title"], x["url"], x["source"],
-             "zh", x["weight"], x["published"], now))
+            "published,first_seen,kind,reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,'',?)",
+            (sid, title_key(rv["title"]), rv["title"], rv["url"], rv["source"],
+             "zh", rv["weight"], rv["published"], now, now))
+        conn.execute("UPDATE items SET reviewed_at=? WHERE id=?", (now, sid))
+    for x in items + backlog:
+        sid = x["id"] or item_id(x["url"], x["title"])
         conn.execute("UPDATE items SET pushed_at=? WHERE id=?", (now, sid))
     # 每日评分留档：md 会被下次覆盖，趋势只能靠这张表
     conn.executemany(

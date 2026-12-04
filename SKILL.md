@@ -1,7 +1,7 @@
 ---
 name: ai-game-radar
 description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「这周 AI 游戏有什么新东西」「AI 游戏情报」「游戏 AI 周报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
-version: 1.2.0
+version: 1.3.0
 ---
 
 # AI 游戏雷达
@@ -135,7 +135,7 @@ python scripts/radar.py render --scored data/scored.json
 
 输出 `out/YYYY-MM-DD.md`，并把这一期的条目记为已推送（写 `pushed_at`），同时把每条的分数存进 `scores` 表。
 
-去重以「已推送」为准，不是「已抓到」：fetch 跑了但没 render 的条目，下次还会出现在候选里，不会因为一次会话中断就丢掉一整期。反过来，被判不相关的条目也会在 7 天窗口内重复出现一两次，属正常，别当成 bug。
+render 还会给 `scored.json` 里**每一条**打 `reviewed_at`，包括被判 `r=0` 丢掉的——「评过」和「上过」是两回事。去重看 `reviewed_at`，不看抓取时间：fetch 跑了但没 render 的条目下次还会回来（不会因为会话中断丢一期），而评审过但没入选的不会天天回来重打分。
 
 然后**把生成的 Markdown 全文直接输出给用户**，不要只说「已生成」。如果用户要的是文件，再补一句路径。
 
@@ -312,6 +312,16 @@ Reddit 的 curl 直连是 403，但 `old.reddit.com` 走浏览器可以读，见
 
 **清库重来**：`rm data/radar.db`，下次 fetch 会重新收集。`scores` 表也在这个库里，删掉等于清空趋势。
 
-**重看已处理的内容**：`pushed_at` 有值的才算处理过。想连已推送的也重看一遍，加 `--ignore-seen`。
+**重看已处理的内容**：`reviewed_at` 有值的才算处理过。想连评审过的也重看一遍，加 `--ignore-seen`。
+
+**GitHub 限流**：Search API 未授权是 10 次/分钟，配了 10 个查询会刚好卡住。脚本按顺序取凭证：环境变量 `GITHUB_TOKEN` → 本机 `gh auth token`，取到就带 `Authorization`（限额 30 次/分钟），取不到就不带。查询级失败会打印、写进 `last_fetch.json` 的 `errors`，并在日报的「源健康」里显示为「部分查询失败」——不会再静默少抓。
+
+**改完先跑测试**：
+
+```bash
+python tests/smoke.py
+```
+
+不联网，直接对函数做断言（评分、去重、分档、Google 解析、凭证），覆盖的都是踩过的坑。加新逻辑时先在里面补一条断言。
 
 **GameLook 必须用 http**，https 不通。
