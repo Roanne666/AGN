@@ -6,7 +6,7 @@ version: 1.0.0
 
 # AI 游戏雷达
 
-个人用的 AI × 游戏开发情报工具。抓 17 个源（7 中文 10 英文），去重后用当前会话给每条打分，产出中文日报。
+个人用的 AI × 游戏开发情报工具。抓 19 个源（7 中文 12 英文），去重后用当前会话给每条打分，产出中文日报。
 
 **设计前提**：不调 LLM API，打分和写摘要由你（agent）在会话里完成；脚本只管抓取、去重、渲染，纯标准库。
 
@@ -26,12 +26,14 @@ Windows 上用 `python`；如果 `python` 不可用改用 `py -3`。
 搜索是快照，不是流——同一组关键词今天搜和下周搜，前排基本一样。所以分四条通道：
 
 **1. 订阅（主力，全自动）**
-`config/sources.json` 里那 12 个源，每次 `fetch` 都拉最新。这是周报的骨架。
+`config/sources.json` 里那 19 个源，每次 `fetch` 都拉最新。这是周报的骨架。
+其中 Google 新闻（中/英）用一条 RSS 覆盖了大量自己没有 feed 的媒体，性价比最高。
 
 **2. 榜单（平台替你筛，每天变）**
 - B站游戏区排行 `https://www.bilibili.com/v/popular/rank/game`（走浏览器，见第 5 步）
 - B站综合热门：`type: bili_popular`，免登录，已配在源里
-- GitHub：查询自带 `pushed:>` + `stars:>`，本身就是活跃度筛选
+- GitHub：两组查询，一组盯成熟项目（stars>60），一组盯新项目（6 个 topic × stars>15），后者专门捞小众开源
+- Reddit `r/aigamedev` 周榜（走浏览器，见第 6 步）——「经验」类内容的主要来源
 - HN：Algolia 按时间窗 + 点数筛
 
 **3. 事件（一次捞一批）**
@@ -180,6 +182,32 @@ Array.from(document.querySelectorAll('section.note-item'))
 
 **游戏葡萄不用抓**：`youxiputao.com` 只是个落地页，正文都发在公众号/小红书/B站，页面上没有文章列表。
 
+### 第 6 步（可选）：Reddit —— 「经验」内容质量最高的地方
+
+第一手的工作流拆解、复盘、带数据的案例，基本都在 Reddit。`curl` 会被 403，但浏览器能读。
+
+**必须用 `old.reddit.com`**：新版页面的 CSP 会拦掉 `evaluate`（报 `EVAL_BLOCKED_BY_PAGE`），旧版没有这个限制。
+
+```bash
+https://old.reddit.com/r/aigamedev/top/?t=week     # 主阵地，全是 AI 做游戏
+https://old.reddit.com/r/gamedev/top/?t=week       # 更泛，需要自己筛 AI
+https://old.reddit.com/r/godot/top/?t=week
+```
+
+`evaluate`：
+
+```js
+Array.from(document.querySelectorAll('#siteTable .thing')).slice(0,20).map(t => {
+  const a = t.querySelector('a.title');
+  const c = t.querySelector('a.comments');
+  const flair = t.querySelector('.linkflairlabel');
+  return (a ? a.textContent.trim().slice(0, 90) : '') + ' | ' + (flair ? flair.textContent : '') + ' | ' + (c ? c.href : '');
+})
+```
+
+**怎么挑**：先看 flair——`Demo | Project | Workflow`、`Discussion`、`Research` 值得读，`Media` 基本都是晒图。再看标题里有没有具体数字（周活、收入、token 花费、耗时）。纯提问帖和「我也来晒一个」直接跳过。
+
+正文要判断质量时用 `read` 读那一帖，比列表靠谱。
 ## 维护
 
 **加源**：编辑 `config/sources.json`。字段：
@@ -194,7 +222,9 @@ Array.from(document.querySelectorAll('section.note-item'))
 - `filter`：是否要求内容命中 AI 关键词
 - `need_game`：综合类站点（GameLook、触乐、机核、HN）必须同时命中游戏词，否则会混进无关 AI 新闻
 
-**已核实不可用的源，不要再加**：Reddit（403）、80.lv（返回拦截页）、Bluesky 公开搜索 API（403）、微博热搜（403）、36氪 feed（返回 HTML，不是 RSS）、GameVibe 之外的多数聚合站（无 feed）。
+**已核实不可用的源，不要再加**：80.lv（返回拦截页）、Bluesky 公开搜索 API（403）、微博热搜（403）、36氪 feed（返回 HTML，不是 RSS）、dev.to AI 频道（几乎没游戏内容）、itch devlog（无有效 feed）、Medium 之外的大多数聚合站。
+
+Reddit 的 curl 直连是 403，但 `old.reddit.com` 走浏览器可以读，见第 6 步——不要因为它「不可用」就跳过，这是经验类内容的主渠道。
 
 **新增源的注意点**：
 - `split_title: true` 用来处理 Google 新闻那种「标题 - 媒体名」的格式，会把媒体名挪到摘要开头

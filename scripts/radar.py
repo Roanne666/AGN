@@ -224,8 +224,8 @@ def fetch_github(src, days):
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
     for query in src.get("queries", []):
         q = "%s pushed:>%s stars:>%d" % (query, since, src.get("min_stars", 60))
-        url = ("https://api.github.com/search/repositories?q=%s&sort=updated&per_page=20"
-               % urllib.parse.quote(q))
+        url = ("https://api.github.com/search/repositories?q=%s&sort=updated&per_page=%d"
+               % (urllib.parse.quote(q), src.get("per_page", 20)))
         try:
             data = json.loads(http_get(url).decode("utf-8", "replace"))
         except Exception as exc:
@@ -545,7 +545,9 @@ def cmd_render(args):
     else:
         lines += ["（本期没有达到必看门槛的内容——这本身是个信号：这周确实没什么硬货。）", ""]
 
-    for topic, title in (("tech", "## 技术与工具链"), ("biz", "## 产品与商业")):
+    for topic, title in (("tech", "## 技术与工具链"),
+                         ("practice", "## 社区实战（经验与方法）"),
+                         ("biz", "## 产品与商业")):
         group = [x for x in mid if x["topic"] == topic]
         if not group:
             continue
