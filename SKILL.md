@@ -1,0 +1,191 @@
+---
+name: ai-game-radar
+description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「这周 AI 游戏有什么新东西」「AI 游戏情报」「游戏 AI 周报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
+version: 1.0.0
+---
+
+# AI 游戏雷达
+
+个人用的 AI × 游戏开发情报工具。抓 12 个源（5 中文 7 英文），去重后用当前会话给每条打分，产出中文日报。
+
+**设计前提**：不调 LLM API，打分和写摘要由你（agent）在会话里完成；脚本只管抓取、去重、渲染，纯标准库。
+
+## 环境
+
+需要 Python 3.9+，零第三方依赖。所有命令在 skill 目录下执行：
+
+```bash
+cd <skill_dir>            # 例如 ~/.agents/skills/ai-game-radar
+python scripts/radar.py fetch --days 7
+```
+
+Windows 上用 `python`；如果 `python` 不可用改用 `py -3`。
+
+## 数据从哪来
+
+搜索是快照，不是流——同一组关键词今天搜和下周搜，前排基本一样。所以分四条通道：
+
+**1. 订阅（主力，全自动）**
+`config/sources.json` 里那 12 个源，每次 `fetch` 都拉最新。这是周报的骨架。
+
+**2. 榜单（平台替你筛，每天变）**
+- B站游戏区排行 `https://www.bilibili.com/v/popular/rank/game`（走浏览器，见第 5 步）
+- B站综合热门：`type: bili_popular`，免登录，已配在源里
+- GitHub：查询自带 `pushed:>` + `stars:>`，本身就是活跃度筛选
+- HN：Algolia 按时间窗 + 点数筛
+
+**3. 事件（一次捞一批）**
+赛事和活动有明确时间窗，值得单独跑一轮：B站 AI 创造公开赛、Epic MegaJam、各类 Game Jam、Unity/Unreal 发布会。搜关键词 + 翻活动页，一周能捞到几十条同主题内容。
+
+**4. 人工（信噪比最高）**
+你刷到的任何东西，一条命令入库：
+
+```bash
+python scripts/radar.py add "https://www.bilibili.com/video/BVxxxx" --source B站 --note "一句话备注"
+```
+
+写进 `data/inbox.jsonl`，下次 `fetch` 自动并进候选。**这是解决「搜不回昨天看到的那条」的正解——看到就存，别指望再搜到。**标题抓不到时加 `--title "..."`。
+
+搜索只干两件事：补课（找方法论、教程）、查证（确认某条消息真假）。不要用它做日常发现。
+
+## 执行流程
+
+### 第 1 步：抓取
+
+```bash
+python scripts/radar.py fetch --days 7
+```
+
+会打印每个源抓到/保留的条数，并写出 `data/candidates.jsonl`。把「原始 N 条 → 候选 M 条」这句话记下来，后面日报头部要用。
+
+如果某个源连续几天保留 0 条，翻一下 `data/last_fetch.json` 里的 `errors`，多半是改版或反爬，告诉用户哪条源挂了，不要自己瞎改选择器。
+
+### 第 2 步：读候选
+
+用 Read 读 `data/candidates.jsonl`。每行一个 JSON：
+
+```json
+{"id":"a1b2c3","title":"...","url":"...","source":"GameLook","lang":"zh",
+ "weight":2,"published":"2026-12-01","excerpt":"..."}
+```
+
+### 第 3 步：打分并写 data/scored.json
+
+对每一条判断，跳过完全不相关的（招聘、纯融资、纯口水战、跟游戏无关的 AI 新闻）。
+
+先明确 `topic`：
+- `tech` —— 工具、模型能力、引擎/平台更新、开源项目、工作流
+- `biz` —— 有真实数据的案例（销量、用户量、收入）、平台政策、商业模式
+
+再打三个分：
+
+| 维度 | 0 | 1–2 | 3 |
+|---|---|---|---|
+| `r` 相关性 | 只蹭 AI 词 | 行业态度、大厂表态、观点 | 新工具/新模型能力/引擎更新/可复用开源项目/带数据的案例 |
+| `a` 可操作性 | 纯观点 | 有细节但要申请或付费 | 开源可跑、工具可试用、有具体数字 |
+| `n` 新颖度 | 旧闻重炒 | 跟进报道 | 首发或新版本 |
+
+来源权重 `weight` 脚本已给：GitHub / itch.io 2，行业媒体与 HN 1，聚合站（GameVibe）0。聚合站只用来交叉验证，不能靠它抬分。
+
+总分 `total = 2r + 2a + n + weight`，满分 16，脚本自动算。必看门槛 13，分类列表门槛 9。
+
+**硬规则**：`GameVibe`、`Hacker News` 这类二次信源如果 `r < 2`，直接不写进结果。
+
+每条还要写两句中文：
+- `summary`：一句话说清是什么（≤60 字，不要复述标题）
+- `why`：为什么值得看 / 对你的判断有什么影响（≤70 字，只在 `total >= 9` 时写）
+
+输出格式（必须是这个结构，`render` 依赖它）：
+
+```json
+{
+  "items": [
+    {"id": "a1b2c3", "topic": "tech", "r": 3, "a": 3, "n": 2,
+     "summary": "腾讯光子开源自研体素引擎，配套创作大赛，支持 Kimi Code 直接调用。",
+     "why": "这是「给 AI 造专用引擎」路线，可能比教 AI 用 UE 更早跑通。"}
+  ]
+}
+```
+
+几条实用判断：
+- 同一件事被多家报道（比如 Valve 取消 Steam 新品节），合成一条，取信息最全的那篇，`source` 选一手源。
+- GitHub 条目看 star 和描述判断，star 低于 100 且描述含糊的直接丢。
+- 中文源里「某厂表态要用 AI」这类没有动作的，`r=1`，进不了必看。
+- 宁缺毋滥。一周只有 5 条够格就只写 5 条，不要凑数。
+
+### 第 4 步：渲染
+
+```bash
+python scripts/radar.py render --scored data/scored.json
+```
+
+输出 `out/YYYY-MM-DD.md`，并把入选条目记为已推送（下次跑不会重复出现）。
+
+然后**把生成的 Markdown 全文直接输出给用户**，不要只说「已生成」。如果用户要的是文件，再补一句路径。
+
+### 第 5 步（可选）：B站 / 小红书
+
+这两站单独跑，别塞进周报的「新闻」逻辑——B站的技术内容是常青教程，不是一周内的新闻。
+
+**B站有两个入口，用错入口就全是展示帖：**
+
+1. **视频：按收藏排序，不要按最新发布**
+   `open` → `https://search.bilibili.com/all?keyword=AI%20游戏开发&order=stow`
+   排序参数：`stow` 收藏 / `click` 播放 / `pubdate` 最新。
+   用「AI做游戏 + pubdate」搜出来全是「我用 AI 做了个 XX」；换成「AI 游戏开发 + stow」才能搜到教程系列，例如 UP 主「英雄哪里出来」的《一人团队开发游戏》系列（250 万播放）。
+
+2. **专栏：技术长文基本都在这里**
+   `open` → `https://search.bilibili.com/article?keyword=AI%20游戏开发`
+   返回约 15 篇，如《我的 AI 游戏开发方法论》《论 AI 在辅助游戏开发中的优点与不足》《笨蛋也能学会的独立游戏开发教程：如何用 AI 事半功倍》。
+   **列表不带日期，`order` 参数也无效**，判断新旧只能点进去读。
+
+3. **游戏区排行榜：每天换一批，最接近「流」**
+   `open` → `https://www.bilibili.com/v/popular/rank/game`
+   `evaluate` → `Array.from(document.querySelectorAll('.rank-item')).slice(0,30).map(e => e.innerText.replace(/\s+/g,' ').slice(0,95) + ' | ' + (e.querySelector('a[href*="/video/BV"]')?.href || ''))`
+   榜单里出现「B站AI创造公开赛」投稿，说明这类内容正在上量。
+
+取链接统一用 `evaluate`——`read` 拿不到 href，`snapshot` 的 ref 也不带：
+
+```js
+// 视频（每张卡片会命中两个 a：封面和标题，结果有重复，取标题那条）
+Array.from(document.querySelectorAll('a[href*="/video/BV"]'))
+  .map(a => ((a.closest('.bili-video-card') || a).innerText || '').replace(/\s+/g, ' ').slice(0, 110) + ' | ' + a.href)
+
+// 专栏
+Array.from(document.querySelectorAll('a[href*="/read/cv"]'))
+  .filter(a => a.textContent.trim().length > 6)
+  .map(a => a.textContent.trim().replace(/\s+/g, ' ') + ' | ' + a.href)
+```
+
+**小红书**（需要登录态，未登录会跳登录页）：以晒单和展示为主，只有「带具体数字的案例」有参考价值。
+
+- `open` → `https://www.xiaohongshu.com/search_result?keyword=AI%20游戏开发&sort=time_descending`
+- `evaluate` → `Array.from(document.querySelectorAll('section.note-item')).map(s => s.innerText.replace(/\s+/g,' ') + ' | ' + (s.querySelector('a[href*="/explore/"]')?.href || ''))`
+
+**取舍**：视频展示帖和晒单基本进不了周报（不是新闻）；专栏长文按正常标准打 `r`/`a`/`n`，分数可以给高，但 `weight` 一律填 0——保证它们最高只到分类列表，不会挤掉一手信息。
+
+追加到 `scored.json` 时带 `"title"`、`"url"`、`"source"`（`B站` / `小红书`）、`"published"`、`"weight": 0`，然后重跑 `render`。
+
+**游戏葡萄不用抓**：`youxiputao.com` 只是个落地页，正文都发在公众号/小红书/B站，页面上没有文章列表。
+
+## 维护
+
+**加源**：编辑 `config/sources.json`。字段：
+
+```json
+{"name":"源名","type":"rss","url":"...","lang":"zh|en","weight":0-2,
+ "filter":true,"need_game":true}
+```
+
+- `type`：`rss` / `gcores` / `hn` / `github` / `bili_popular`
+- `weight`：0 = 聚合站，1 = 行业媒体/HN，2 = 一手（GitHub、itch.io）
+- `filter`：是否要求内容命中 AI 关键词
+- `need_game`：综合类站点（GameLook、触乐、机核、HN）必须同时命中游戏词，否则会混进无关 AI 新闻
+
+**已核实不可用的源，不要再加**：Reddit（403）、80.lv（返回拦截页）。
+
+**清库重来**：`rm data/radar.db`，下次 fetch 会重新收集。
+
+**重看已处理的内容**：`fetch` 会把抓到的条目记为已处理（打过分的也算），想再捞一遍加 `--ignore-seen`。
+
+**GameLook 必须用 http**，https 不通。

@@ -1,0 +1,121 @@
+{
+  "sources": [
+    {
+      "name": "GameLook",
+      "type": "rss",
+      "url": "http://www.gamelook.com.cn/feed/",
+      "lang": "zh",
+      "weight": 1,
+      "filter": true,
+      "need_game": true
+    },
+    {
+      "name": "触乐",
+      "type": "rss",
+      "url": "https://www.chuapp.com/feed",
+      "lang": "zh",
+      "weight": 1,
+      "filter": true,
+      "need_game": true
+    },
+    {
+      "name": "indienova",
+      "type": "rss",
+      "url": "https://indienova.com/feed/",
+      "lang": "zh",
+      "weight": 1,
+      "filter": true,
+      "need_game": true
+    },
+    {
+      "name": "机核",
+      "type": "gcores",
+      "url": "https://www.gcores.com/gapi/v1/articles?page%5Blimit%5D=50&sort=-published-at",
+      "lang": "zh",
+      "weight": 1,
+      "filter": true,
+      "need_game": true
+    },
+    {
+      "name": "Game Developer",
+      "type": "rss",
+      "url": "https://www.gamedeveloper.com/rss.xml",
+      "lang": "en",
+      "weight": 1,
+      "filter": true,
+      "need_game": false
+    },
+    {
+      "name": "GamesIndustry.biz",
+      "type": "rss",
+      "url": "https://www.gamesindustry.biz/feed",
+      "lang": "en",
+      "weight": 1,
+      "filter": true,
+      "need_game": false
+    },
+    {
+      "name": "PocketGamer.biz",
+      "type": "rss",
+      "url": "https://www.pocketgamer.biz/rss/",
+      "lang": "en",
+      "weight": 1,
+      "filter": true,
+      "need_game": false
+    },
+    {
+      "name": "itch.io",
+      "type": "rss",
+      "url": "https://itch.io/games/tag-artificial-intelligence.xml",
+      "lang": "en",
+      "weight": 2,
+      "filter": false,
+      "need_game": false
+    },
+    {
+      "name": "GameVibe",
+      "type": "rss",
+      "url": "https://gamevibe.io/rss",
+      "lang": "en",
+      "weight": 0,
+      "filter": false,
+      "need_game": false
+    },
+    {
+      "name": "Hacker News",
+      "type": "hn",
+      "queries": [
+        "AI game",
+        "game engine AI",
+        "Claude game",
+        "prompt to game"
+      ],
+      "lang": "en",
+      "weight": 1,
+      "min_points": 10,
+      "need_game": true
+    },
+    {
+      "name": "GitHub",
+      "type": "github",
+      "queries": [
+        "topic:ai-game-development",
+        "topic:prompt-to-game",
+        "topic:ai-game",
+        "topic:game-agent"
+      ],
+      "lang": "en",
+      "weight": 2,
+      "min_stars": 60,
+      "need_game": false
+    },
+    {
+      "name": "B站热门",
+      "type": "bili_popular",
+      "lang": "zh",
+      "weight": 0,
+      "filter": true,
+      "need_game": true
+    }
+  ]
+}
