@@ -299,6 +299,9 @@ def db_connect():
         title TEXT, url TEXT, source TEXT, lang TEXT, weight INTEGER,
         published TEXT, first_seen TEXT, pushed_at TEXT)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tkey ON items(title_key)")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
+    if "kind" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN kind TEXT DEFAULT ''")
     conn.commit()
     return conn
 
@@ -368,13 +371,14 @@ def cmd_fetch(args):
                 "weight": it["weight"],
                 "published": pub.strftime("%Y-%m-%d") if pub else "",
                 "excerpt": it["excerpt"],
+                "kind": "",
             })
             got += 1
             conn.execute(
-                "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,published,first_seen)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,published,first_seen,kind)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (key, tkey, title, canon_url(it["url"]), it["source"], it["lang"],
-                 it["weight"], it["published"], now.isoformat(timespec="seconds")))
+                 it["weight"], it["published"], now.isoformat(timespec="seconds"), ""))
         conn.commit()
         stats.append({"source": src["name"], "count": got})
         print("  %-18s 抓到 %3d 条，保留 %3d 条" % (src["name"], len(items), got))
@@ -402,19 +406,45 @@ def cmd_fetch(args):
                 "source": it.get("source") or "手动", "lang": "zh", "weight": 1,
                 "published": pub.strftime("%Y-%m-%d") if pub else "",
                 "excerpt": it.get("note", ""),
+                "kind": "backlog",
             })
             n_manual += 1
             conn.execute(
-                "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,published,first_seen)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,published,first_seen,kind)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (key, title_key(title), title, canon_url(url),
                  it.get("source") or "手动", "zh", 1,
                  pub.strftime("%Y-%m-%d") if pub else "",
-                 now.isoformat(timespec="seconds")))
+                 now.isoformat(timespec="seconds"), "backlog"))
         conn.commit()
         if n_manual:
             print("  %-18s 手动入库 %d 条" % ("inbox", n_manual))
             stats.append({"source": "inbox", "count": n_manual})
+
+    # 源健康：连续 0 条或报错的源，下一期日报会提示
+    health_path = os.path.join(ROOT, "data", "health.json")
+    health = {}
+    if os.path.exists(health_path):
+        try:
+            health = json.load(open(health_path, encoding="utf-8"))
+        except Exception:
+            health = {}
+    for s in stats:
+        name = s["source"]
+        if name == "inbox":
+            continue
+        h = health.get(name) or {"zero_streak": 0, "last_ok": "", "last_error": ""}
+        if s.get("error"):
+            h["last_error"] = str(s["error"])[:150]
+        elif s["count"] == 0:
+            h["zero_streak"] = int(h.get("zero_streak", 0)) + 1
+        else:
+            h["zero_streak"] = 0
+            h["last_ok"] = now.strftime("%Y-%m-%d")
+            h["last_error"] = ""
+        health[name] = h
+    json.dump(health, open(health_path, "w", encoding="utf-8"),
+              ensure_ascii=False, indent=2)
 
     # 二次去重：同一次运行内按标题归并
     dedup, seen_t = [], set()
@@ -566,7 +596,7 @@ def cmd_render(args):
 
     conn = db_connect()
     rows = {r[0]: r for r in conn.execute(
-        "SELECT id,title,url,source,lang,weight,published FROM items")}
+        "SELECT id,title,url,source,lang,weight,published,kind FROM items")}
     # 权重以当前配置为准，改了 config 不用重抓
     cfg_weight = {}
     try:
@@ -579,7 +609,7 @@ def cmd_render(args):
     for e in entries:
         row = rows.get(e.get("id"))
         if row:
-            _, title, url, source, lang, weight, published = row
+            _, title, url, source, lang, weight, published, kind = row
             weight = cfg_weight.get(source, weight)
         else:
             title, url = e.get("title", ""), e.get("url", "")
@@ -587,6 +617,7 @@ def cmd_render(args):
                                                e.get("lang", "zh"),
                                                e.get("weight", 1),
                                                e.get("published", ""))
+            kind = e.get("kind", "")
         if not title:
             continue
         d = parse_date(published)
@@ -599,9 +630,12 @@ def cmd_render(args):
         items.append({"title": title, "url": url, "source": source,
                       "published": published, "topic": e.get("topic", "tech"),
                       "summary": e.get("summary", ""), "why": e.get("why", ""),
-                      "total": total, "id": e.get("id")})
+                      "total": total, "id": e.get("id"),
+                      "kind": kind or e.get("kind", "")})
 
     items.sort(key=lambda x: -x["total"])
+    backlog = [x for x in items if x["kind"] == "backlog"]
+    items = [x for x in items if x["kind"] != "backlog"]
     must = [x for x in items if x["total"] >= args.must]
     rest = [x for x in items if x["total"] < args.must]
     mid = [x for x in rest if x["total"] >= args.mid]
@@ -614,13 +648,26 @@ def cmd_render(args):
     day = args.date or datetime.now().strftime("%Y-%m-%d")
     lines = ["# AI 游戏雷达 · %s（近 %s 天）" % (day, meta.get("days", "?")), ""]
     if meta:
-        lines.append("> 采集 %d 个源 · 原始 %d 条 · 去重后 %d 条 · 入选 %d 条"
-                     % (len([s for s in meta.get("sources", []) if s.get("source") != "inbox"]),
-                        meta.get("raw", 0),
-                        meta.get("kept", 0), len(items)))
-        failed = [s["source"] for s in meta.get("sources", []) if s.get("error")]
-        if failed:
-            lines.append("> 抓取失败：%s" % "、".join(failed))
+        parts = ["采集 %d 个源" % len([s for s in meta.get("sources", [])
+                                     if s.get("source") != "inbox"])]
+        if meta.get("raw"):
+            parts.append("本次抓到 %d 条" % meta["raw"])
+        if meta.get("kept"):
+            parts.append("新增候选 %d 条" % meta["kept"])
+        parts.append("入选 %d 条" % len(items))
+        if meta.get("at"):
+            parts.append("抓取于 %s" % meta["at"])
+        lines.append("> " + " · ".join(parts))
+        lines.append("")
+
+    overview = data.get("overview") if isinstance(data, dict) else None
+    if overview:
+        if isinstance(overview, str):
+            overview = [overview]
+        lines.append("## 本周判断")
+        lines.append("")
+        for line in overview:
+            lines.append(line if line.lstrip().startswith(("-", ">", "*")) else "- " + line)
         lines.append("")
 
     def entry_md(x, num=None):
@@ -659,6 +706,31 @@ def cmd_render(args):
             one = " — %s" % x["summary"] if x["summary"] else ""
             lines.append("- [%s](%s) · %s%s" % (x["title"], x["url"], x["source"], one))
         lines.append("")
+
+    if backlog:
+        lines.append("## 补课（手动入库，不限时间窗）")
+        lines.append("")
+        for x in backlog:
+            lines += entry_md(x)
+
+    hp = os.path.join(ROOT, "data", "health.json")
+    if os.path.exists(hp):
+        try:
+            health = json.load(open(hp, encoding="utf-8"))
+        except Exception:
+            health = {}
+        issues = [(k, v) for k, v in health.items()
+                  if v.get("last_error") or int(v.get("zero_streak", 0)) >= 2]
+        if issues:
+            lines.append("## 源健康")
+            lines.append("")
+            for k, v in issues:
+                if v.get("last_error"):
+                    lines.append("- **%s** 抓取失败：%s" % (k, v["last_error"]))
+                else:
+                    lines.append("- **%s** 连续 %d 次 0 条，可能改版或停更（上次有内容：%s）"
+                                 % (k, int(v.get("zero_streak", 0)), v.get("last_ok") or "未知"))
+            lines.append("")
 
     os.makedirs(OUT_DIR, exist_ok=True)
     path = args.out or os.path.join(OUT_DIR, "%s.md" % day)
