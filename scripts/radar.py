@@ -371,13 +371,31 @@ def db_connect():
         conn.execute("ALTER TABLE items ADD COLUMN reviewed_at TEXT")
         # 存量迁移：已经进过日报的，视为已评审
         conn.execute("UPDATE items SET reviewed_at=pushed_at WHERE pushed_at IS NOT NULL")
+    if "batch" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN batch TEXT")
     # 每日评分留档：日报 md 会被覆盖，分数只有进表才谈得上趋势
     conn.execute("""CREATE TABLE IF NOT EXISTS scores(
         day TEXT, id TEXT, topic TEXT, source TEXT,
         r INTEGER, a INTEGER, n INTEGER, weight INTEGER, total INTEGER,
         tier TEXT, title TEXT, PRIMARY KEY(day, id))""")
+    # 抓取批次：日报头部要用「这批条目来自哪次 fetch」的统计，不是最近一次
+    conn.execute("""CREATE TABLE IF NOT EXISTS batches(
+        id TEXT PRIMARY KEY, at TEXT, meta TEXT)""")
     conn.commit()
     return conn
+
+
+def dominant_batch(conn, ids):
+    """这批条目里占多数的抓取批次。混合批次时取多数，别为了几条改写整期。"""
+    ids = [i for i in ids if i]
+    if not ids:
+        return ""
+    marks = ",".join("?" * len(ids))
+    row = conn.execute(
+        "SELECT batch, COUNT(*) FROM items WHERE id IN (%s)"
+        " AND batch IS NOT NULL AND batch != ''"
+        " GROUP BY batch ORDER BY COUNT(*) DESC LIMIT 1" % marks, ids).fetchone()
+    return row[0] if row else ""
 
 
 def is_seen(conn, key, tkey, days=45):
@@ -410,6 +428,7 @@ def cmd_fetch(args):
     subscribed = [s["name"] for s in sources if not s.get("use_outlet")]
     conn = db_connect()
     now = datetime.now()
+    batch_id = now.isoformat(timespec="seconds")
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
 
     raw_total = 0
@@ -470,6 +489,8 @@ def cmd_fetch(args):
                 (key, tkey, title, canon_url(it["url"]), it["source"], it["lang"],
                  it["weight"], pub.strftime("%Y-%m-%d") if pub else "",
                  now.isoformat(timespec="seconds"), ""))
+            # 重新抓到的条目要更新批次，否则日报头部会指向更早那次
+            conn.execute("UPDATE items SET batch=? WHERE id=?", (batch_id, key))
         conn.commit()
         parts = [p for p in PARTIAL_ERRORS if p["source"] == src["name"]]
         errors.extend(parts)
@@ -567,9 +588,14 @@ def cmd_fetch(args):
             fh.write(json.dumps(it, ensure_ascii=False) + "\n")
 
     meta = {"at": now.strftime("%Y-%m-%d %H:%M"), "days": args.days,
+            "batch": batch_id,
             "raw": raw_total, "kept": len(dedup), "sources": stats,
             "errors": errors}
     json.dump(meta, open(LAST_FETCH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    # 批次统计留档，render 才知道这批条目当初抓了多少
+    conn.execute("INSERT OR REPLACE INTO batches(id,at,meta) VALUES(?,?,?)",
+                 (batch_id, meta["at"], json.dumps(meta, ensure_ascii=False)))
+    conn.commit()
 
     print("\n原始 %d 条 -> 去重后候选 %d 条" % (raw_total, len(dedup)))
     print("候选文件: %s" % CANDIDATES)
@@ -775,6 +801,16 @@ def cmd_render(args):
     meta = {}
     if os.path.exists(LAST_FETCH):
         meta = json.load(open(LAST_FETCH, encoding="utf-8"))
+    # 头部统计对账到这批条目所属的抓取批次：先抓下一批、再回头出上一批的报告时，
+    # 直接用 last_fetch 会把数字写成新一批的。
+    bid = dominant_batch(conn, reviewed.keys())
+    if bid:
+        row = conn.execute("SELECT meta FROM batches WHERE id=?", (bid,)).fetchone()
+        if row:
+            try:
+                meta = json.loads(row[0])
+            except Exception:
+                pass
 
     day = args.date or datetime.now().strftime("%Y-%m-%d")
     lines = ["# AI 游戏雷达 · %s（近 %s 天）" % (day, meta.get("days", "?")), ""]

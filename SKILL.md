@@ -137,6 +137,8 @@ python scripts/radar.py render --scored data/scored.json
 
 render 还会给 `scored.json` 里**每一条**打 `reviewed_at`，包括被判 `r=0` 丢掉的——「评过」和「上过」是两回事。去重看 `reviewed_at`，不看抓取时间：fetch 跑了但没 render 的条目下次还会回来（不会因为会话中断丢一期），而评审过但没入选的不会天天回来重打分。
 
+日报头部的「采集 N 个源 · 抓到 / 新增 / 抓取于」取自**这批条目所属的抓取批次**，不是最近一次 fetch。先抓下一批、再回头出上一批的报告，头部不会串成新一批的数字。批次记在 `items.batch` 和 `batches` 表里；混批次时按多数算。老条目没有批次记录，会回退到 `last_fetch.json`。
+
 然后**把生成的 Markdown 全文直接输出给用户**，不要只说「已生成」。如果用户要的是文件，再补一句路径。
 
 看趋势：

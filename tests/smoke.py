@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from contextlib import redirect_stdout
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -78,6 +79,7 @@ try:
     print("[3] 抓取请求带凭证 + 查询级失败留痕")
     seen = {}
     radar._TOKEN = "tkn"
+    orig_sleep = radar.time.sleep
     radar.time.sleep = lambda s: None
 
     def fake_get(url, timeout=25, headers=None):
@@ -99,6 +101,7 @@ try:
     check("查询失败被记录", len(radar.PARTIAL_ERRORS) == 2, radar.PARTIAL_ERRORS)
     check("记录带源名", radar.PARTIAL_ERRORS[0]["source"] == "GitHub")
     check("记录带查询", radar.PARTIAL_ERRORS[0]["query"] == "topic:a")
+    radar.time.sleep = orig_sleep
 
     print("[4] 去重以 reviewed_at 为准")
     conn = radar.db_connect()
@@ -239,6 +242,51 @@ try:
     check("候选文件同为归一日期",
           bool(cand) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cand[0]["published"]) is not None,
           cand[:1])
+
+    print("[11] 日报头部锁定评分批次")
+    radar.DB = os.path.join(tmp, "batch.db")
+    json.dump({"sources": [
+        {"name": "F", "type": "rss", "url": "http://f", "lang": "en",
+         "weight": 1, "filter": False, "need_game": False},
+    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
+
+    def feed(n, tag):
+        body = "".join(
+            "<item><title>%s %d</title><link>https://e.com/%s/%d</link>"
+            "<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate>"
+            "<description>d</description></item>" % (tag, i, tag, i) for i in range(n))
+        return ('<?xml version="1.0"?><rss version="2.0"><channel>%s</channel></rss>'
+                % body).encode("utf-8")
+
+    radar.http_get = lambda *a, **k: feed(2, "one")
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_fetch(args(days=7, ignore_seen=True, watch=False))
+
+    sc2 = {"items": [
+        {"id": radar.item_id("https://e.com/one/%d" % i, "one %d" % i),
+         "topic": "tech", "r": 3, "a": 3, "n": 1, "summary": "s"} for i in range(2)]}
+    sp2 = os.path.join(tmp, "scored2.json")
+    json.dump(sc2, open(sp2, "w", encoding="utf-8"), ensure_ascii=False)
+    md2 = os.path.join(tmp, "out2.md")
+    r2 = args(scored=sp2, out=md2, date="2026-12-04", must=7, mid=5)
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_render(r2)
+    h1 = open(md2, encoding="utf-8").read().splitlines()[2]
+    check("头部用本批统计（2 条）", "抓到 2 条" in h1, h1)
+
+    time.sleep(1.1)  # 让两次抓取落在不同的秒，批次 id 才不同
+    radar.http_get = lambda *a, **k: feed(3, "two")
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_fetch(args(days=7, ignore_seen=True, watch=False))
+    latest = json.load(open(radar.LAST_FETCH, encoding="utf-8"))
+    check("第二次抓取确实换了批次", latest["raw"] == 3, latest["raw"])
+
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_render(r2)
+    h2 = open(md2, encoding="utf-8").read().splitlines()[2]
+    check("再抓一批后头部仍锁原批次", "抓到 2 条" in h2 and "抓到 3 条" not in h2, h2)
+    cb = radar.db_connect()
+    check("batches 表留了两批", cb.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 2)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
