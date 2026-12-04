@@ -29,6 +29,7 @@ CONFIG = os.path.join(ROOT, "config", "sources.json")
 DB = os.path.join(ROOT, "data", "radar.db")
 CANDIDATES = os.path.join(ROOT, "data", "candidates.jsonl")
 INBOX = os.path.join(ROOT, "data", "inbox.jsonl")
+WATCH_DIR = os.path.join(ROOT, "data", "watch")
 LAST_FETCH = os.path.join(ROOT, "data", "last_fetch.json")
 OUT_DIR = os.path.join(ROOT, "out")
 
@@ -315,6 +316,9 @@ def is_seen(conn, key, tkey, days=45):
 # ---------------------------------------------------------------- fetch
 
 def cmd_fetch(args):
+    if getattr(args, "watch", False):
+        cmd_watch(args)
+        print()
     sources = json.load(open(CONFIG, encoding="utf-8"))["sources"]
     conn = db_connect()
     now = datetime.now()
@@ -436,6 +440,85 @@ def cmd_fetch(args):
     print("候选文件: %s" % CANDIDATES)
     if len(dedup) > 220:
         print("提示: 候选偏多，可加大 --days/提高 min_points 再跑")
+
+
+
+# ---------------------------------------------------------------- 仓库更新监控
+
+BADGE_HOSTS = ("shields.io", "badgen.net", "travis-ci", "circleci.com", "codecov.io",
+               "github.com/.*/actions", "badge.fury.io", "img.shields.io")
+
+
+def fetch_readme(repo):
+    for branch in ("main", "master", "HEAD"):
+        for name in ("README.md", "readme.md", "README.MD", "Readme.md"):
+            url = "https://raw.githubusercontent.com/%s/%s/%s" % (repo, branch, name)
+            try:
+                data = http_get(url, timeout=20)
+                if data and len(data) > 200:
+                    return data.decode("utf-8", "replace")
+            except Exception:
+                continue
+    return ""
+
+
+def extract_links(md):
+    """抽出 README 里的所有外链。awesome 列表的新条目就是新链接。"""
+    urls = set()
+    for line in md.splitlines():
+        for m in re.finditer(r"https?://[^\s\)\]\"'<>]+", line):
+            u = m.group(0).rstrip(".,;:)")
+            if any(re.search(b, u) for b in BADGE_HOSTS):
+                continue
+            urls.add(u)
+    return urls
+
+
+def cmd_watch(args):
+    conf = json.load(open(CONFIG, encoding="utf-8"))
+    targets = conf.get("watch", [])
+    if not targets:
+        print("config/sources.json 里没有 watch 列表")
+        return
+    os.makedirs(WATCH_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(INBOX), exist_ok=True)
+    today = datetime.now().strftime("%Y-%m-%d")
+    added = 0
+
+    for item in targets:
+        repo = item["repo"] if isinstance(item, dict) else item
+        slug = repo.replace("/", "__")
+        store = os.path.join(WATCH_DIR, slug + ".json")
+        md = fetch_readme(repo)
+        if not md:
+            print("  [失败] %-44s 拿不到 README" % repo)
+            continue
+        urls = extract_links(md)
+        old = set(json.load(open(store, encoding="utf-8"))) if os.path.exists(store) else set()
+        new = sorted(urls - old)
+        gone = len(old - urls)
+        json.dump(sorted(urls), open(store, "w", encoding="utf-8"), ensure_ascii=False)
+
+        if not old:
+            print("  %-44s 建立基线 %d 个链接" % (repo, len(urls)))
+            continue
+        if not new:
+            print("  %-44s 无更新（链接 %d，减少 %d）" % (repo, len(urls), gone))
+            continue
+
+        note = "本周新增 %d 条：" % len(new) + "；".join(u.split("//")[-1][:60] for u in new[:6])
+        with open(INBOX, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "title": "%s 更新：新增 %d 条" % (repo, len(new)),
+                "url": "https://github.com/" + repo,
+                "source": "GitHub 更新",
+                "published": today,
+                "note": note,
+            }, ensure_ascii=False) + "\n")
+        added += 1
+        print("  %-44s 新增 %d 条，减少 %d 条" % (repo, len(new), gone))
+
+    print("\n%d 个仓库有更新，已写入 inbox，下次 fetch 会带上" % added)
 
 
 def guess_title(url):
@@ -601,7 +684,11 @@ def main():
     f = sub.add_parser("fetch", help="抓取并生成候选列表")
     f.add_argument("--days", type=int, default=7)
     f.add_argument("--ignore-seen", action="store_true", help="忽略历史去重")
+    f.add_argument("--watch", action="store_true", help="先跑一遍仓库更新检查")
     f.set_defaults(func=cmd_fetch)
+
+    w = sub.add_parser("watch", help="检查 watch 列表里的仓库有没有更新")
+    w.set_defaults(func=cmd_watch)
 
     a = sub.add_parser("add", help="手动把一个链接存入下期候选")
     a.add_argument("url")

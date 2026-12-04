@@ -236,9 +236,32 @@ Array.from(document.querySelectorAll('#siteTable .thing'))
 
 换频道只改 `handle`，不用去翻 channelId。适合跟做 AI 游戏实验的创作者——这类人更新慢，但每期都是完整项目复盘。
 
+### 第 8 步（可选）：仓库更新检查
+
+awesome 列表和工具类仓库每天都在 push，但值得看的是「README 里又加了几条」。脚本按链接集合做差集，只在真的新增时才产出条目。
+
+```bash
+python scripts/radar.py watch           # 单独跑
+python scripts/radar.py fetch --watch   # 抓取时顺带跑
+```
+
+监控清单在 `config/sources.json` 的 `watch` 数组，只写 `owner/repo`：
+
+```json
+"watch": [
+  {"repo": "SubmitGame/awesome-ai-game-dev-tools"},
+  {"repo": "Yuan-ManX/ai-game-devtools"}
+]
+```
+
+- 第一次跑只建基线，不报更新
+- 之后只在新增时产出「xxx 更新：新增 N 条」，摘要里带新增链接的域名
+- 基线存在 `data/watch/<owner>__<repo>.json`，删掉就会重建
+- 读的是 raw.githubusercontent.com 的 README，不走 API，不受 60 次/小时限制
+
 ## 维护
 
-**加源**：编辑 `config/sources.json`。字段：
+**加源**：编辑 `config/sources.json` 的 `sources` 数组。字段：
 
 ```json
 {"name":"源名","type":"rss","url":"...","lang":"zh|en","weight":0-2,

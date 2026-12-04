@@ -187,5 +187,28 @@
       "need_game": true,
       "url": "https://medium.com/feed/tag/game-development"
     }
+  ],
+  "watch": [
+    {
+      "repo": "SubmitGame/awesome-ai-game-dev-tools"
+    },
+    {
+      "repo": "Eurekaleo/awesome-ai-for-games"
+    },
+    {
+      "repo": "Anil-matcha/awesome-ai-game-generation"
+    },
+    {
+      "repo": "lappemic/awesome-ai-built-games"
+    },
+    {
+      "repo": "Yuan-ManX/ai-game-devtools"
+    },
+    {
+      "repo": "JingyeChen/awesome-game-generation"
+    },
+    {
+      "repo": "WhiteTowerAI/ohmygame"
+    }
   ]
 }
