@@ -102,6 +102,12 @@ python scripts/radar.py fetch --days 7
 - `summary`：一句话说清是什么（≤60 字，不要复述标题）
 - `why`：为什么值得看 / 对你的判断有什么影响（≤70 字，只在 `total >= 5` 时写）
 
+**标题要翻译成中文**：英文源的标题写进 `title_zh`，日报显示它而不是原标题。原标题留在库里（去重靠它），不用改。
+
+- 翻译要像中文标题，不是机翻：调整语序、去掉「Report:」「Announcing」这类前缀。
+- **不翻译标识符**：GitHub 仓库名（`Bogzx/bg3-agent-harness`）、产品名（Unity Spark、Pillowfort）、引擎名、版本号原样保留。一条标题里既有产品名又有描述时，只翻描述部分。
+- 中文源的条目不用写 `title_zh`。
+
 输出格式（必须是这个结构，`render` 依赖它）：
 
 ```json
@@ -113,7 +119,8 @@ python scripts/radar.py fetch --days 7
   ],
   "items": [
     {"id": "a1b2c3", "topic": "tech", "r": 3, "a": 3, "n": 2,
-     "summary": "腾讯光子开源自研体素引擎，配套创作大赛，支持 Kimi Code 直接调用。",
+     "title_zh": "腾讯光子开源自研体素引擎，配套创作大赛",
+     "summary": "支持 Kimi Code 直接调用，附创作大赛入口。",
      "why": "这是「给 AI 造专用引擎」路线，可能比教 AI 用 UE 更早跑通。"}
   ]
 }
@@ -133,13 +140,19 @@ python scripts/radar.py fetch --days 7
 python scripts/radar.py render --scored data/scored.json
 ```
 
-输出 `out/YYYY-MM-DD.md`，并把这一期的条目记为已推送（写 `pushed_at`），同时把每条的分数存进 `scores` 表。
+输出 `out/YYYY-MM-DD.md` 和同名的 `.html`（单文件自包含：内联 CSS + 内联 JS、无外链资源，可离线打开或直接发给别人），并把这一期的条目记为已推送（写 `pushed_at`），同时把每条的分数存进 `scores` 表。
+
+HTML 版是一个前端页面，不是 Markdown 换皮：顶栏主题切换、左栏分区导航与抓取漏斗、阅读进度条；必看用大卡片、分类用可展开的单行、速览用密集列表，三种密度对应三种重要度。快捷键 `j` `k` 移动焦点、`t` 切主题，点过的条目标记已读（`localStorage`）。
+
+**不做搜索和筛选**：日报是拿来通读的，33 条全部看完，筛选机制没有意义。页面只保留影响阅读体验的交互。
+
+想改观感改 `templates/report.html`（CSS + JS + 五个占位符 `{{TITLE}}`/`{{NAV}}`/`{{HERO}}`/`{{BODY}}`/`{{FOOTER}}`），不用动 Python。只想要 Markdown 时加 `--no-html`。
 
 render 还会给 `scored.json` 里**每一条**打 `reviewed_at`，包括被判 `r=0` 丢掉的——「评过」和「上过」是两回事。去重看 `reviewed_at`，不看抓取时间：fetch 跑了但没 render 的条目下次还会回来（不会因为会话中断丢一期），而评审过但没入选的不会天天回来重打分。
 
 日报头部的「采集 N 个源 · 抓到 / 新增 / 抓取于」取自**这批条目所属的抓取批次**，不是最近一次 fetch。先抓下一批、再回头出上一批的报告，头部不会串成新一批的数字。批次记在 `items.batch` 和 `batches` 表里；混批次时按多数算。老条目没有批次记录，会回退到 `last_fetch.json`。
 
-然后**把生成的 Markdown 全文直接输出给用户**，不要只说「已生成」。如果用户要的是文件，再补一句路径。
+然后**把生成的 Markdown 全文直接输出给用户**，不要只说「已生成」。如果用户要的是文件，再补一句路径。HTML 版默认一起生成，需要看观感时打开 `out/YYYY-MM-DD.html`。
 
 看趋势：
 
@@ -324,6 +337,6 @@ Reddit 的 curl 直连是 403，但 `old.reddit.com` 走浏览器可以读，见
 python tests/smoke.py
 ```
 
-不联网，直接对函数做断言（评分、去重、分档、Google 解析、凭证），覆盖的都是踩过的坑。加新逻辑时先在里面补一条断言。
+不联网，直接对函数做断言（评分、去重、分档、Google 解析、凭证、HTML 转义），覆盖的都是踩过的坑。加新逻辑时先在里面补一条断言。
 
 **GameLook 必须用 http**，https 不通。

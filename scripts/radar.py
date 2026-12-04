@@ -11,6 +11,7 @@
 import argparse
 import gzip
 import hashlib
+import html
 import json
 import os
 import re
@@ -32,6 +33,7 @@ INBOX = os.path.join(ROOT, "data", "inbox.jsonl")
 WATCH_DIR = os.path.join(ROOT, "data", "watch")
 LAST_FETCH = os.path.join(ROOT, "data", "last_fetch.json")
 OUT_DIR = os.path.join(ROOT, "out")
+TEMPLATE = os.path.join(ROOT, "templates", "report.html")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
@@ -729,7 +731,8 @@ def total_score(entry, weight):
     return 2 * num(entry.get("a")) + num(entry.get("n")) + num(weight)
 
 
-def cmd_render(args):
+def build_report(args):
+    """把 scored.json + 库 + 批次对账成一份渲染模型，md 与 html 共用。"""
     data = json.load(open(args.scored, encoding="utf-8"))
     entries = data.get("items", data) if isinstance(data, dict) else data
 
@@ -772,7 +775,8 @@ def cmd_render(args):
         # 聚合站（weight 0）的弱相关条目直接丢弃
         if weight <= 0 and num(e.get("r")) < 2:
             continue
-        items.append({"title": title, "url": url, "source": source,
+        items.append({"title": (e.get("title_zh") or "").strip() or title,
+                      "title_raw": title, "url": url, "source": source,
                       "published": published, "topic": e.get("topic", "tech"),
                       "summary": e.get("summary", ""), "why": e.get("why", ""),
                       "total": total, "id": e.get("id"),
@@ -813,6 +817,27 @@ def cmd_render(args):
                 pass
 
     day = args.date or datetime.now().strftime("%Y-%m-%d")
+    overview = data.get("overview") if isinstance(data, dict) else None
+    if isinstance(overview, str):
+        overview = [overview]
+
+    hp = os.path.join(ROOT, "data", "health.json")
+    health = []
+    if os.path.exists(hp):
+        try:
+            raw_health = json.load(open(hp, encoding="utf-8"))
+        except Exception:
+            raw_health = {}
+        health = [(k, v) for k, v in raw_health.items()
+                  if v.get("last_error") or int(v.get("zero_streak", 0)) >= 2]
+
+    return {"day": day, "meta": meta, "overview": overview, "must": must, "mid": mid,
+            "brief": brief, "backlog": backlog, "items": items, "reviewed": reviewed,
+            "health": health, "conn": conn}
+
+
+def write_markdown(model, path):
+    day, meta = model["day"], model["meta"]
     lines = ["# AI 游戏雷达 · %s（近 %s 天）" % (day, meta.get("days", "?")), ""]
     if meta:
         parts = ["采集 %d 个源" % len([s for s in meta.get("sources", [])
@@ -821,16 +846,14 @@ def cmd_render(args):
             parts.append("本次抓到 %d 条" % meta["raw"])
         if meta.get("kept"):
             parts.append("新增候选 %d 条" % meta["kept"])
-        parts.append("入选 %d 条" % len(items))
+        parts.append("入选 %d 条" % len(model["items"]))
         if meta.get("at"):
             parts.append("抓取于 %s" % meta["at"])
         lines.append("> " + " · ".join(parts))
         lines.append("")
 
-    overview = data.get("overview") if isinstance(data, dict) else None
+    overview = model["overview"]
     if overview:
-        if isinstance(overview, str):
-            overview = [overview]
         lines.append("## 本周判断")
         lines.append("")
         for line in overview:
@@ -849,8 +872,8 @@ def cmd_render(args):
 
     lines.append("## 必看")
     lines.append("")
-    if must:
-        for i, x in enumerate(must, 1):
+    if model["must"]:
+        for i, x in enumerate(model["must"], 1):
             lines += entry_md(x, i)
     else:
         lines += ["（本期没有达到必看门槛的内容——这本身是个信号：这周确实没什么硬货。）", ""]
@@ -858,7 +881,7 @@ def cmd_render(args):
     for topic, title in (("tech", "## 技术与工具链"),
                          ("practice", "## 社区实战（经验与方法）"),
                          ("biz", "## 产品与商业")):
-        group = [x for x in mid if x["topic"] == topic]
+        group = [x for x in model["mid"] if x["topic"] == topic]
         if not group:
             continue
         lines.append(title)
@@ -866,44 +889,284 @@ def cmd_render(args):
         for x in group:
             lines += entry_md(x)
 
-    if brief:
+    if model["brief"]:
         lines.append("## 速览")
         lines.append("")
-        for x in brief:
+        for x in model["brief"]:
             one = " — %s" % x["summary"] if x["summary"] else ""
             lines.append("- [%s](%s) · %s%s" % (x["title"], x["url"], x["source"], one))
         lines.append("")
 
-    if backlog:
+    if model["backlog"]:
         lines.append("## 补课（手动入库，不限时间窗）")
         lines.append("")
-        for x in backlog:
+        for x in model["backlog"]:
             lines += entry_md(x)
 
-    hp = os.path.join(ROOT, "data", "health.json")
-    if os.path.exists(hp):
-        try:
-            health = json.load(open(hp, encoding="utf-8"))
-        except Exception:
-            health = {}
-        issues = [(k, v) for k, v in health.items()
-                  if v.get("last_error") or int(v.get("zero_streak", 0)) >= 2]
-        if issues:
-            lines.append("## 源健康")
-            lines.append("")
-            for k, v in issues:
-                if v.get("last_error"):
-                    lines.append("- **%s** 抓取失败：%s" % (k, v["last_error"]))
-                else:
-                    lines.append("- **%s** 连续 %d 次抓到 0 条，可能改版或停更（上次有内容：%s）"
-                                 % (k, int(v.get("zero_streak", 0)), v.get("last_ok") or "未知"))
-            lines.append("")
+    if model["health"]:
+        lines.append("## 源健康")
+        lines.append("")
+        for k, v in model["health"]:
+            if v.get("last_error"):
+                lines.append("- **%s** 抓取失败：%s" % (k, v["last_error"]))
+            else:
+                lines.append("- **%s** 连续 %d 次抓到 0 条，可能改版或停更（上次有内容：%s）"
+                             % (k, int(v.get("zero_streak", 0)), v.get("last_ok") or "未知"))
+        lines.append("")
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    path = args.out or os.path.join(OUT_DIR, "%s.md" % day)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
 
+
+# ---------------------------------------------------------------- html
+
+TOPIC_TITLES = (("tech", "技术与工具链"),
+                ("practice", "社区实战（经验与方法）"),
+                ("biz", "产品与商业"))
+
+
+def esc(text):
+    return html.escape(str("" if text is None else text), quote=True)
+
+
+def safe_href(url):
+    """只放行 http/https：feed 里的 javascript: / data: 一律降级成 #。"""
+    try:
+        scheme = urllib.parse.urlparse(str(url or "")).scheme.lower()
+    except Exception:
+        return "#"
+    return esc(url) if scheme in ("http", "https") else "#"
+
+
+TOPIC_SHORT = {"tech": "技术", "practice": "实战", "biz": "商业"}
+
+
+def item_attrs(x):
+    """已读状态与键盘导航靠 data-tier / data-id，样式靠 class。"""
+    return ('data-tier="%s" data-id="%s"'
+            % (esc(x.get("tier", "")), esc(x.get("id") or "")))
+
+
+def cells_html(key, label, value, cap=3):
+    v = max(0, min(cap, num(value)))
+    cells = "".join('<i class="%s"></i>' % ("on" if i < v else "") for i in range(cap))
+    return ('<span class="metric" data-k="%s" title="%s %d/%d">%s'
+            '<span class="cells">%s</span></span>'
+            % (key, esc(label), v, cap, esc(label), cells))
+
+
+def mini_html(x):
+    """分类行的迷你评分条：三段宽度按 2a : n : w 分配，总长对应满分 11。"""
+    parts = (("a", 2 * num(x.get("a"))), ("n", num(x.get("n"))), ("w", num(x.get("weight"))))
+    segs = "".join('<i style="flex:%d 0 0"></i>' % v for _, v in parts)
+    return ('<span class="mini" title="可操作 %d · 新颖 %d · 来源权重 %d">%s</span>'
+            % (num(x.get("a")), num(x.get("n")), num(x.get("weight")), segs))
+
+
+def feature_html(x, rank):
+    """必看：大卡片，整卡可点，评分明细展开显示。"""
+    tag = TOPIC_SHORT.get(x.get("topic"), "")
+    out = ['      <article class="feat" %s>' % item_attrs(x),
+           '        <div class="feat-top">',
+           '          <span class="rank">%02d</span>' % rank,
+           '          <h3><a href="%s" target="_blank" rel="noopener noreferrer">%s</a></h3>'
+           % (safe_href(x["url"]), esc(x["title"])),
+           '          <span class="tag">%s</span>' % esc(tag),
+           '        </div>',
+           '        <p class="meta"><span>%s</span> · %s</p>'
+           % (esc(x["source"]), esc(x["published"] or "无日期"))]
+    if x["summary"]:
+        out.append('        <p class="summary">%s</p>' % esc(x["summary"]))
+    if x["why"]:
+        out.append('        <p class="why"><b>为什么值得看</b>'
+                   '<span>%s</span></p>' % esc(x["why"]))
+    out += ['        <div class="metrics">',
+            '          %s%s%s' % (cells_html("a", "可操作", x.get("a")),
+                                 cells_html("n", "新颖", x.get("n")),
+                                 cells_html("w", "权重", x.get("weight"), cap=2)),
+            '          <span class="total" title="总分"><b>%d</b><span>/11</span></span>'
+            % num(x.get("total")),
+            '        </div>',
+            '      </article>']
+    return out
+
+
+def row_html(x):
+    """分类：单行 + 点击就地展开摘要与 why。"""
+    out = ['      <article class="row" %s data-open="0">' % item_attrs(x),
+           '        <div class="row-head">',
+           '          <h3><a href="%s" target="_blank" rel="noopener noreferrer">%s</a></h3>'
+           % (safe_href(x["url"]), esc(x["title"])),
+           '          <p class="meta"><span>%s</span> · %s</p>'
+           % (esc(x["source"]), esc(x["published"] or "无日期")),
+           '          <span class="row-side">%s'
+           '<span class="total" title="总分"><b>%d</b></span>'
+           '<button class="row-toggle" type="button" aria-expanded="false" '
+           'aria-label="展开详情">'
+           '<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+           'stroke-width="1.6" aria-hidden="true"><path d="M4 6.5 8 10.5l4-4" '
+           'stroke-linecap="round" stroke-linejoin="round"/></svg></button></span>'
+           % (mini_html(x), num(x.get("total"))),
+           '        </div>',
+           '        <div class="row-body" hidden>']
+    if x["summary"]:
+        out.append('          <p class="summary">%s</p>' % esc(x["summary"]))
+    if x["why"]:
+        out.append('          <p class="why"><b>为什么值得看</b>'
+                   '<span>%s</span></p>' % esc(x["why"]))
+    out += ['          <a class="ext" href="%s" target="_blank" rel="noopener noreferrer">'
+            '打开原文 →</a>' % safe_href(x["url"]),
+            '        </div>',
+            '      </article>']
+    return out
+
+
+def brief_html(x):
+    """速览：单行密集列表。"""
+    return ['        <li %s><a class="t" href="%s" target="_blank" '
+            'rel="noopener noreferrer">%s</a>'
+            '<span class="src">%s</span>'
+            '<span class="arrow" aria-hidden="true">→</span></li>'
+            % (item_attrs(x), safe_href(x["url"]), esc(x["title"]), esc(x["source"]))]
+
+
+def section_html(sid, title, count, inner, note=""):
+    """一个可折叠分区：summary 里放标题 + 计数，计数由 JS 按筛选结果刷新。"""
+    badge = ('<span class="count">%d</span>' % count) if count is not None else ""
+    out = ['    <section class="sec" id="%s">' % sid,
+           '      <details open>',
+           '        <summary><h2>%s%s</h2>'
+           '<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+           'stroke-width="1.6" aria-hidden="true"><path d="M4 6.5 8 10.5l4-4" '
+           'stroke-linecap="round" stroke-linejoin="round"/></svg></summary>'
+           % (esc(title), badge),
+           '        <div class="rule"></div>']
+    out += inner if inner else ['        <p class="sec-note">%s</p>'
+                                % esc(note or "本期没有内容。")]
+    out += ['      </details>',
+            '    </section>']
+    return out
+
+
+def render_html(model, path):
+    """按 templates/report.html 合成单文件页面：内联 CSS + 内联 JS、零外链。"""
+    if not os.path.exists(TEMPLATE):
+        return ""
+    tpl = open(TEMPLATE, encoding="utf-8").read()
+    meta = model["meta"]
+    title = "AI 游戏雷达 · %s（近 %s 天）" % (model["day"], meta.get("days", "?"))
+
+    # ---- 导航 ----
+    nav = [("s-overview", "本周判断", None),
+           ("s-must", "必看", len(model["must"]))]
+    for topic, name in TOPIC_TITLES:
+        group = [x for x in model["mid"] if x["topic"] == topic]
+        if group:
+            nav.append(("s-%s" % topic, name.split("（")[0], len(group)))
+    if model["brief"]:
+        nav.append(("s-brief", "速览", len(model["brief"])))
+    if model["backlog"]:
+        nav.append(("s-backlog", "补课", len(model["backlog"])))
+    if model["health"]:
+        nav.append(("s-health", "源健康", None))
+    nav_html = ['    <ul class="nav">']
+    for sid, name, count in nav:
+        badge = ('<b>%d</b>' % count) if count is not None else ""
+        nav_html.append('      <li><a href="#%s"><span>%s</span>%s</a></li>'
+                        % (sid, esc(name), badge))
+    nav_html.append('    </ul>')
+
+    # ---- hero：本周判断 + 抓取漏斗 ----
+    src_n = len([s for s in meta.get("sources", []) if s.get("source") != "inbox"])
+    hero = ['    <section class="hero" id="s-overview">',
+            '      <p class="kicker">AI GAME RADAR · 近 %s 天</p>' % esc(meta.get("days", "?")),
+            '      <h1>AI 游戏雷达 · %s</h1>' % esc(model["day"])]
+    sub = ["采集 %d 个源" % src_n]
+    if meta.get("at"):
+        sub.append("抓取于 %s" % meta["at"])
+    hero.append('      <p class="sub">%s</p>' % esc(" · ".join(sub)))
+    if model["overview"]:
+        hero.append('      <ul class="lede">')
+        for line in model["overview"]:
+            text = line.lstrip("-*> ").strip() or line
+            hero.append('        <li>%s</li>' % esc(text))
+        hero.append('      </ul>')
+
+    funnel = [("抓到", num(meta.get("raw"))), ("候选", num(meta.get("kept"))),
+              ("入选", len(model["items"])), ("必看", len(model["must"]))]
+    top = max([v for _, v in funnel] + [1])
+    hero.append('      <div class="funnel">')
+    for name, value in funnel:
+        pct = max(2.0, round(100.0 * value / top, 1)) if value else 0
+        hero.append('        <div class="fn"><span class="l">%s</span>'
+                    '<span class="t"><i style="width:%s%%"></i></span>'
+                    '<span class="v">%d</span></div>' % (esc(name), pct, value))
+    hero.append('      </div>')
+    hero.append('    </section>')
+
+    # ---- 正文 ----
+    body = []
+    body += section_html(
+        "s-must", "必看", len(model["must"]),
+        [line for i, x in enumerate(model["must"], 1) for line in feature_html(x, i)],
+        note="本期没有达到必看门槛的内容——这本身是个信号：这周确实没什么硬货。")
+
+    for topic, name in TOPIC_TITLES:
+        group = [x for x in model["mid"] if x["topic"] == topic]
+        if not group:
+            continue
+        body += section_html("s-%s" % topic, name, len(group),
+                             [line for x in group for line in row_html(x)])
+
+    if model["brief"]:
+        body += section_html("s-brief", "速览", len(model["brief"]),
+                             ['        <ul class="brief">'] +
+                             [line for x in model["brief"] for line in brief_html(x)] +
+                             ['        </ul>'])
+
+    if model["backlog"]:
+        body += section_html("s-backlog", "补课（手动入库，不限时间窗）",
+                             len(model["backlog"]),
+                             [line for x in model["backlog"] for line in row_html(x)])
+
+    if model["health"]:
+        inner = ['        <div class="warn"><ul>']
+        for k, v in model["health"]:
+            if v.get("last_error"):
+                inner.append('          <li><b>%s</b> 抓取失败：%s</li>'
+                             % (esc(k), esc(v["last_error"])))
+            else:
+                inner.append('          <li><b>%s</b> 连续 %d 次抓到 0 条，可能改版或停更'
+                             '（上次有内容：%s）</li>'
+                             % (esc(k), int(v.get("zero_streak", 0)),
+                                esc(v.get("last_ok") or "未知")))
+        inner += ['        </ul></div>']
+        body += section_html("s-health", "源健康", None, inner)
+
+    footer = ("总分 = 2×可操作 + 新颖 + 来源权重，满分 11 · 抓取批次 %s"
+              % esc(meta.get("at") or "未知"))
+
+    out = (tpl.replace("{{TITLE}}", esc(title))
+              .replace("{{NAV}}", "\n".join(nav_html))
+              .replace("{{HERO}}", "\n".join(hero))
+              .replace("{{BODY}}", "\n".join(body))
+              .replace("{{FOOTER}}", footer))
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(out)
+    return path
+
+
+def cmd_render(args):
+    model = build_report(args)
+    os.makedirs(OUT_DIR, exist_ok=True)
+    path = args.out or os.path.join(OUT_DIR, "%s.md" % model["day"])
+    write_markdown(model, path)
+    html_path = ""
+    if not getattr(args, "no_html", False):
+        html_path = render_html(model, os.path.splitext(path)[0] + ".html")
+
+    conn, reviewed = model["conn"], model["reviewed"]
+    items, backlog = model["items"], model["backlog"]
     now = datetime.now().isoformat(timespec="seconds")
     for sid, rv in reviewed.items():
         # 直接追加进 scored.json 的条目（B站/小红书）在 items 里没有行，先补一行
@@ -914,22 +1177,26 @@ def cmd_render(args):
              "zh", rv["weight"], rv["published"], now, now))
         conn.execute("UPDATE items SET reviewed_at=? WHERE id=?", (now, sid))
     for x in items + backlog:
-        sid = x["id"] or item_id(x["url"], x["title"])
+        sid = x["id"] or item_id(x["url"], x["title_raw"])
         conn.execute("UPDATE items SET pushed_at=? WHERE id=?", (now, sid))
     # 每日评分留档：md 会被下次覆盖，趋势只能靠这张表。
     # 同日重跑要先清掉旧行，否则从 scored.json 里删掉的条目会一直留在趋势里。
+    day = model["day"]
     conn.execute("DELETE FROM scores WHERE day=?", (day,))
     conn.executemany(
         "INSERT OR REPLACE INTO scores"
         "(day,id,topic,source,r,a,n,weight,total,tier,title)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        [(day, x["id"] or item_id(x["url"], x["title"]), x["topic"], x["source"],
+        [(day, x["id"] or item_id(x["url"], x["title_raw"]), x["topic"], x["source"],
           x["r"], x["a"], x["n"], x["weight"], x["total"], x["tier"], x["title"])
          for x in items + backlog])
     conn.commit()
 
     print("日报已生成: %s" % path)
-    print("必看 %d / 分类 %d / 速览 %d" % (len(must), len(mid), len(brief)))
+    if html_path:
+        print("HTML 版: %s" % html_path)
+    print("必看 %d / 分类 %d / 速览 %d"
+          % (len(model["must"]), len(model["mid"]), len(model["brief"])))
 
 
 # ---------------------------------------------------------------- trend
@@ -986,6 +1253,7 @@ def main():
     r.add_argument("--date", default=None)
     r.add_argument("--must", type=int, default=7, help="必看门槛（满分 11）")
     r.add_argument("--mid", type=int, default=5, help="进分类列表门槛")
+    r.add_argument("--no-html", action="store_true", help="只出 Markdown，不合成 HTML")
     r.set_defaults(func=cmd_render)
 
     t = sub.add_parser("trend", help="看历史评分趋势")

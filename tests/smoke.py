@@ -128,28 +128,35 @@ try:
     scored = {
         "overview": ["主线一句话。"],
         "items": [
-            {"id": "A", "topic": "tech", "r": 3, "a": 3, "n": 1, "summary": "sA", "why": "wA"},
+            {"id": "A", "topic": "tech", "r": 3, "a": 3, "n": 1, "summary": "sA", "why": "wA",
+             "title_zh": "A 的中文标题"},
             {"id": "B", "topic": "tech", "r": 0, "a": None, "n": 3, "summary": "sB"},
             {"id": "C", "topic": "tech", "r": 3, "a": 3, "n": 3, "summary": "sC"},
             {"id": "D", "topic": "practice", "r": 3, "a": 3, "n": 3, "summary": "sD"},
             {"title": "E 手写入", "url": "https://e.com/E", "source": "B站", "weight": 0,
-             "topic": "practice", "r": 3, "a": 3, "n": 3, "summary": "sE", "kind": "backlog"},
+             "topic": "practice", "r": 3, "a": 3, "n": 3, "summary": "sE", "kind": "backlog",
+             "title_zh": "E 的中文标题"},
         ],
     }
     sp = os.path.join(tmp, "scored.json")
     json.dump(scored, open(sp, "w", encoding="utf-8"), ensure_ascii=False)
     md_path = os.path.join(tmp, "out.md")
-    rargs = args(scored=sp, out=md_path, date="2026-12-04", must=7, mid=5)
+    rargs = args(scored=sp, out=md_path, date="2026-12-04", must=7, mid=5, no_html=False)
     radar.cmd_render(rargs)
     md = open(md_path, encoding="utf-8").read()
 
-    check("null 的 a 不导致崩溃", "A 一手必看" in md)
+    check("null 的 a 不导致崩溃", "A 的中文标题" in md)
+    check("title_zh 顶替原标题", "A 一手必看" not in md)
     check("r=0 被丢弃", "B 只蹭词" not in md)
-    check("一手高分进必看", md.index("A 一手必看") < md.index("## 技术与工具链"))
+    check("一手高分进必看", md.index("A 的中文标题") < md.index("## 技术与工具链"))
     check("聚合站高分不进必看", "C 聚合站高分" not in md.split("## 必看")[1].split("## ")[0])
     check("weight0 不进必看", "D 手动渠道" not in md.split("## 必看")[1].split("## ")[0])
-    check("补课独立成段", "## 补课（手动入库，不限时间窗）" in md and "E 手写入" in md)
+    check("补课独立成段", "## 补课（手动入库，不限时间窗）" in md and "E 的中文标题" in md)
     check("本周判断写入", "## 本周判断" in md)
+    check("库里的标题仍是原文（去重靠它）",
+          conn.execute("SELECT title FROM items WHERE id='A'").fetchone()[0] == "A 一手必看")
+    check("留档标题用中文",
+          conn.execute("SELECT title FROM scores WHERE id='A'").fetchone()[0] == "A 的中文标题")
 
     rows = conn.execute("SELECT id,tier,total FROM scores WHERE day='2026-12-04'").fetchall()
     check("scores 落档 4 条", len(rows) == 4, rows)
@@ -161,6 +168,19 @@ try:
     check("手写条目已标记",
           conn.execute("SELECT reviewed_at FROM items WHERE id=?",
                        (radar.item_id("https://e.com/E", "E 手写入"),)).fetchone()[0] is not None)
+
+    html5 = open(os.path.splitext(md_path)[0] + ".html", encoding="utf-8").read()
+    check("md 首行格式未变", md.splitlines()[0].startswith("# AI 游戏雷达 · 2026-12-04（近"),
+          md.splitlines()[0])
+    check("html 条目数与评分表一致", html5.count("data-tier=") == len(rows), len(rows))
+    check("html 含必看与分类区块", "必看" in html5 and "技术与工具链" in html5)
+    check("必看用 feature 卡", html5.count('class="feat"') == 1)
+    check("分类与补课用 row", html5.count('class="row"') == 3)
+    check("每条都带 data-tier / data-id",
+          html5.count("data-tier=") == html5.count("data-id=") == len(rows))
+    check("分类行默认折叠", html5.count('<div class="row-body" hidden>') == 3)
+    check("无搜索与筛选控件",
+          not any(k in html5 for k in ('id="q"', 'id="min"', 'data-filter=', 'fbar')))
 
     print("[6] 重跑幂等")
     radar.cmd_render(rargs)
@@ -268,7 +288,7 @@ try:
     sp2 = os.path.join(tmp, "scored2.json")
     json.dump(sc2, open(sp2, "w", encoding="utf-8"), ensure_ascii=False)
     md2 = os.path.join(tmp, "out2.md")
-    r2 = args(scored=sp2, out=md2, date="2026-12-04", must=7, mid=5)
+    r2 = args(scored=sp2, out=md2, date="2026-12-04", must=7, mid=5, no_html=False)
     with redirect_stdout(io.StringIO()):
         radar.cmd_render(r2)
     h1 = open(md2, encoding="utf-8").read().splitlines()[2]
@@ -287,6 +307,56 @@ try:
     check("再抓一批后头部仍锁原批次", "抓到 2 条" in h2 and "抓到 3 条" not in h2, h2)
     cb = radar.db_connect()
     check("batches 表留了两批", cb.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 2)
+
+    print("[12] HTML 渲染与转义")
+    radar.DB = os.path.join(tmp, "html.db")
+    json.dump({"sources": [
+        {"name": "GitHub", "type": "rss", "url": "", "lang": "en", "weight": 2},
+    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
+    radar.db_connect()
+    scored3 = {"overview": ["主线里的 <b>标签</b> 也要转义。"],
+               "items": [
+                   {"title": "正常条目", "url": "https://e.com/ok", "source": "GitHub",
+                    "weight": 2, "published": "2026-12-04", "topic": "tech",
+                    "r": 3, "a": 3, "n": 3, "summary": "s1", "why": "w1"},
+                   {"title": "<script>alert(1)</script>", "url": "https://e.com/x",
+                    "source": "GitHub", "weight": 2, "published": "2026-12-04",
+                    "topic": "tech", "r": 3, "a": 2, "n": 2, "summary": "s2"},
+                   {"title": "坏链接", "url": "javascript:alert(1)", "source": "GitHub",
+                    "weight": 2, "published": "2026-12-04", "topic": "tech",
+                    "r": 3, "a": 2, "n": 2, "summary": "s3"},
+               ]}
+    sp3 = os.path.join(tmp, "scored3.json")
+    json.dump(scored3, open(sp3, "w", encoding="utf-8"), ensure_ascii=False)
+    md3 = os.path.join(tmp, "out3.md")
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_render(args(scored=sp3, out=md3, date="2026-12-04", must=7, mid=5,
+                              no_html=False))
+    html3_path = os.path.splitext(md3)[0] + ".html"
+    check("html 与 md 同目录同名", os.path.exists(html3_path))
+    h3 = open(html3_path, encoding="utf-8").read()
+    check("标题里的 <script> 被转义", "<script>alert(1)</script>" not in h3
+          and "&lt;script&gt;" in h3)
+    check("overview 里的标签被转义", "&lt;b&gt;" in h3)
+    check("javascript: 链接降级为 #", "javascript:" not in h3 and 'href="#"' in h3)
+    check("无外链 css/js", 'rel="stylesheet"' not in h3 and 'src="http' not in h3)
+    check("内联 JS 不含外链", "http://" not in h3.split("<script>")[1]
+          and "https://" not in h3.split("<script>")[1])
+    check("占位符全部替换", "{{" not in h3)
+    check("三条都进必看", h3.count('class="feat"') == 3)
+    check("无速览区块时不渲染", 'id="s-brief"' not in h3)
+    check("模板带交互骨架",
+          all(k in h3 for k in ('id="theme"', 'class="nav"', 'class="funnel"',
+                                'data-tier=', 'data-open="0"' if 'class="row"' in h3
+                                else 'class="feat"')))
+    check("nav 指向存在的分区",
+          all(('id="%s"' % sid) in h3 for sid in re.findall(r'<a href="#(s-[a-z]+)"', h3)))
+
+    md4 = os.path.join(tmp, "out4.md")
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_render(args(scored=sp3, out=md4, date="2026-12-04", must=7, mid=5,
+                              no_html=True))
+    check("--no-html 不产出 html", not os.path.exists(os.path.splitext(md4)[0] + ".html"))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
