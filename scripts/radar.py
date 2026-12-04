@@ -269,9 +269,22 @@ def fetch_bili_popular(src, days):
     return out
 
 
+def fetch_youtube(src, days):
+    """只给 handle（@xxx）就行，自动解析 channelId 再读频道 RSS。"""
+    cid = src.get("channel_id") or ""
+    if not cid:
+        handle = src.get("handle", "").lstrip("@")
+        html = http_get("https://www.youtube.com/@" + handle).decode("utf-8", "replace")
+        m = re.search(r'"channelId":"(UC[\w-]{20,})"', html)
+        cid = m.group(1) if m else ""
+    if not cid:
+        raise RuntimeError("解析不到 channelId: %s" % src.get("handle"))
+    return fetch_rss({**src, "url": "https://www.youtube.com/feeds/videos.xml?channel_id=" + cid}, days)
+
+
 FETCHERS = {"rss": fetch_rss, "gcores": fetch_gcores,
             "hn": fetch_hn, "github": fetch_github,
-            "bili_popular": fetch_bili_popular}
+            "bili_popular": fetch_bili_popular, "youtube": fetch_youtube}
 
 
 # ---------------------------------------------------------------- 去重库

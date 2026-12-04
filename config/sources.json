@@ -39,11 +39,11 @@
     },
     {
       "name": "YouTube AI and Games",
-      "type": "rss",
+      "type": "youtube",
       "lang": "en",
       "weight": 1,
       "filter": false,
-      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCov_51F0betb6hJ6Gumxg3Q"
+      "handle": "@AIandGames"
     },
     {
       "name": "GameLook",

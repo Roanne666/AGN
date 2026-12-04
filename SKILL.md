@@ -188,13 +188,17 @@ Array.from(document.querySelectorAll('section.note-item'))
 
 **必须用 `old.reddit.com`**：新版页面的 CSP 会拦掉 `evaluate`（报 `EVAL_BLOCKED_BY_PAGE`），旧版没有这个限制。
 
-```bash
-https://old.reddit.com/r/aigamedev/top/?t=week     # 主阵地，全是 AI 做游戏
-https://old.reddit.com/r/gamedev/top/?t=week       # 更泛，需要自己筛 AI
-https://old.reddit.com/r/godot/top/?t=week
-```
+三个节点，两种取法：
 
-`evaluate`：
+| 节点 | 取法 |
+|---|---|
+| `r/aigamedev` | 全收，几乎每条都和 AI 做游戏相关 |
+| `r/gamedev` | 周榜前 25 条里只有 3–5 条涉及 AI，必须按标题筛 |
+| `r/godot` | AI 内容更少，多为「AI 生成素材 + Godot」的项目展示 |
+
+地址统一是 `https://old.reddit.com/r/<sub>/top/?t=week`。
+
+**r/aigamedev 直接取**：
 
 ```js
 Array.from(document.querySelectorAll('#siteTable .thing')).slice(0,20).map(t => {
@@ -205,9 +209,33 @@ Array.from(document.querySelectorAll('#siteTable .thing')).slice(0,20).map(t => 
 })
 ```
 
-**怎么挑**：先看 flair——`Demo | Project | Workflow`、`Discussion`、`Research` 值得读，`Media` 基本都是晒图。再看标题里有没有具体数字（周活、收入、token 花费、耗时）。纯提问帖和「我也来晒一个」直接跳过。
+**r/gamedev、r/godot 必须加 AI 过滤**。子版搜索页 `?q=AI` 在 old.reddit 会被重定向回原页面，别指望它，直接在结果里筛：
+
+```js
+const AI = /AI|LLM|Claude|GPT|Gemini|generative|agent|diffusion/i;
+Array.from(document.querySelectorAll('#siteTable .thing'))
+  .map(t => ({ t: (t.querySelector('a.title') || {}).textContent?.trim() || '',
+               f: (t.querySelector('.linkflairlabel') || {}).textContent || '',
+               u: (t.querySelector('a.comments') || {}).href || '' }))
+  .filter(x => AI.test(x.t)).slice(0, 15)
+  .map(x => x.t.slice(0, 85) + ' | ' + x.f + ' | ' + x.u)
+```
+
+**怎么挑**：先看 flair——`Demo | Project | Workflow`、`Discussion`、`Postmortem`、`Research` 值得读，`Media`、`projects` 多是晒图。再看标题里有没有具体数字（周活、收入、token 花费、耗时）。纯提问帖和「我也来晒一个」直接跳过。
 
 正文要判断质量时用 `read` 读那一帖，比列表靠谱。
+
+### 第 7 步（可选）：YouTube 频道
+
+`type: youtube` + `handle` 就能订阅任意频道，脚本自己把 handle 解析成 channelId：
+
+```json
+{"name": "AI and Games 视频", "type": "youtube", "handle": "@AIandGames",
+ "lang": "en", "weight": 1, "filter": false}
+```
+
+换频道只改 `handle`，不用去翻 channelId。适合跟做 AI 游戏实验的创作者——这类人更新慢，但每期都是完整项目复盘。
+
 ## 维护
 
 **加源**：编辑 `config/sources.json`。字段：
@@ -217,7 +245,7 @@ Array.from(document.querySelectorAll('#siteTable .thing')).slice(0,20).map(t => 
  "filter":true,"need_game":true}
 ```
 
-- `type`：`rss` / `gcores` / `hn` / `github` / `bili_popular`
+- `type`：`rss` / `gcores` / `hn` / `github` / `bili_popular` / `youtube`（用 `handle`，不用 url）
 - `weight`：0 = 聚合站，1 = 行业媒体/HN，2 = 一手（GitHub、itch.io）
 - `filter`：是否要求内容命中 AI 关键词
 - `need_game`：综合类站点（GameLook、触乐、机核、HN）必须同时命中游戏词，否则会混进无关 AI 新闻
