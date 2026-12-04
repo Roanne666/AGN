@@ -1,6 +1,51 @@
 {
   "sources": [
     {
+      "name": "Google新闻中文",
+      "type": "rss",
+      "lang": "zh",
+      "weight": 1,
+      "filter": true,
+      "need_game": true,
+      "split_title": true,
+      "url": "https://news.google.com/rss/search?q=AI+%E6%B8%B8%E6%88%8F+OR+AI+%E5%BC%95%E6%93%8E&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+    },
+    {
+      "name": "Google新闻英文",
+      "type": "rss",
+      "lang": "en",
+      "weight": 1,
+      "filter": true,
+      "need_game": true,
+      "split_title": true,
+      "url": "https://news.google.com/rss/search?q=%22AI%22+game+development+OR+%22AI+games%22&hl=en-US&gl=US&ceid=US:en"
+    },
+    {
+      "name": "游戏陀螺",
+      "type": "rss",
+      "lang": "zh",
+      "weight": 1,
+      "filter": true,
+      "need_game": true,
+      "url": "https://www.youxituoluo.com/feed"
+    },
+    {
+      "name": "AI and Games",
+      "type": "rss",
+      "lang": "en",
+      "weight": 1,
+      "filter": false,
+      "url": "https://www.aiandgames.com/feed"
+    },
+    {
+      "name": "YouTube AI and Games",
+      "type": "rss",
+      "lang": "en",
+      "weight": 1,
+      "filter": false,
+      "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCov_51F0betb6hJ6Gumxg3Q"
+    },
+    {
       "name": "GameLook",
       "type": "rss",
       "url": "http://www.gamelook.com.cn/feed/",

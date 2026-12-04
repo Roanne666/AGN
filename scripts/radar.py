@@ -44,8 +44,8 @@ ZH_RE = re.compile("|".join(re.escape(k) for k in ZH_KW), re.I)
 EN_RE = re.compile(r"(?<![A-Za-z])ai(?![A-Za-z])|" +
                    "|".join(re.escape(k) for k in EN_KW), re.I)
 GAME_RE = re.compile(
-    r"游戏|手游|端游|独立游戏|引擎|关卡|玩法|策划|玩家|上线|发行|游戏人|"
-    r"npc|game|gamedev|game dev|engine|playable|indie|steam", re.I)
+    r"游戏|手游|端游|独立游戏|游戏引擎|关卡|玩法|策划|玩家|游戏人|"
+    r"npc|game|gamedev|game dev|game engine|playable|indie|steam", re.I)
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -167,8 +167,17 @@ def parse_feed(data):
 def fetch_rss(src, days):
     data = http_get(src["url"])
     items = parse_feed(data)
-    return [{**it, "source": src["name"], "lang": src["lang"],
-             "weight": src["weight"]} for it in items]
+    out = []
+    for it in items:
+        # Google 新闻的标题形如「标题 - 媒体名」，把媒体名挪到摘要前面
+        if src.get("split_title"):
+            title, sep, origin = it["title"].rpartition(" - ")
+            if sep and 0 < len(origin) <= 20:
+                it["title"] = title.strip()
+                it["excerpt"] = "[%s] %s" % (origin.strip(), it["excerpt"])
+        out.append({**it, "source": src["name"], "lang": src["lang"],
+                    "weight": src["weight"]})
+    return out
 
 
 def fetch_gcores(src, days):

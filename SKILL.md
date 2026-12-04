@@ -6,7 +6,7 @@ version: 1.0.0
 
 # AI 游戏雷达
 
-个人用的 AI × 游戏开发情报工具。抓 12 个源（5 中文 7 英文），去重后用当前会话给每条打分，产出中文日报。
+个人用的 AI × 游戏开发情报工具。抓 17 个源（7 中文 10 英文），去重后用当前会话给每条打分，产出中文日报。
 
 **设计前提**：不调 LLM API，打分和写摘要由你（agent）在会话里完成；脚本只管抓取、去重、渲染，纯标准库。
 
@@ -157,10 +157,22 @@ Array.from(document.querySelectorAll('a[href*="/read/cv"]'))
   .map(a => a.textContent.trim().replace(/\s+/g, ' ') + ' | ' + a.href)
 ```
 
-**小红书**（需要登录态，未登录会跳登录页）：以晒单和展示为主，只有「带具体数字的案例」有参考价值。
+**小红书**（需要登录态）。三个入口，只有一个能当流用：
 
-- `open` → `https://www.xiaohongshu.com/search_result?keyword=AI%20游戏开发&sort=time_descending`
-- `evaluate` → `Array.from(document.querySelectorAll('section.note-item')).map(s => s.innerText.replace(/\s+/g,' ') + ' | ' + (s.querySelector('a[href*="/explore/"]')?.href || ''))`
+1. **关注流**（唯一真正的流）：`https://www.xiaohongshu.com/explore?channel_id=homefeed.follow`
+   前提是你关注了做 AI 游戏 / 独立开发的博主。没关注的话这里就是猫、饭和壁纸——平台不会替你找。
+2. **搜索**：`https://www.xiaohongshu.com/search_result?keyword=AI%20游戏开发&sort=time_descending`
+   **排序参数无效**——`sort=popularity_descending` 试过，返回结果和按时间排一样，本质是固定快照。
+3. **首页推荐流** `https://www.xiaohongshu.com/explore` 与工作内容完全无关，不要用。
+
+取列表统一用：
+
+```js
+Array.from(document.querySelectorAll('section.note-item'))
+  .map(s => s.innerText.replace(/\s+/g,' ') + ' | ' + (s.querySelector('a[href*="/explore/"]')?.href || ''))
+```
+
+内容以晒单和展示为主，只有「带具体数字」的帖子（收益、用户量、上架天数）有参考价值。想让这个源变有用，唯一的办法是先在账号里关注一批相关博主，然后只读关注流。
 
 **取舍**：视频展示帖和晒单基本进不了周报（不是新闻）；专栏长文按正常标准打 `r`/`a`/`n`，分数可以给高，但 `weight` 一律填 0——保证它们最高只到分类列表，不会挤掉一手信息。
 
@@ -182,7 +194,11 @@ Array.from(document.querySelectorAll('a[href*="/read/cv"]'))
 - `filter`：是否要求内容命中 AI 关键词
 - `need_game`：综合类站点（GameLook、触乐、机核、HN）必须同时命中游戏词，否则会混进无关 AI 新闻
 
-**已核实不可用的源，不要再加**：Reddit（403）、80.lv（返回拦截页）。
+**已核实不可用的源，不要再加**：Reddit（403）、80.lv（返回拦截页）、Bluesky 公开搜索 API（403）、微博热搜（403）、36氪 feed（返回 HTML，不是 RSS）、GameVibe 之外的多数聚合站（无 feed）。
+
+**新增源的注意点**：
+- `split_title: true` 用来处理 Google 新闻那种「标题 - 媒体名」的格式，会把媒体名挪到摘要开头
+- 综合类站点必须设 `need_game: true`，否则「AI 引擎」「AI 上线」这类词会把无关新闻带进来
 
 **清库重来**：`rm data/radar.db`，下次 fetch 会重新收集。
 
