@@ -1,7 +1,7 @@
 ---
 name: ai-game-radar
 description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「这周 AI 游戏有什么新东西」「AI 游戏情报」「游戏 AI 周报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
-version: 1.1.0
+version: 1.2.0
 ---
 
 # AI 游戏雷达
@@ -27,7 +27,7 @@ Windows 上用 `python`；如果 `python` 不可用改用 `py -3`。
 
 **1. 订阅（主力，全自动）**
 `config/sources.json` 里那 19 个源，每次 `fetch` 都拉最新。这是周报的骨架。
-其中 Google 新闻（中/英）用一条 RSS 覆盖了大量自己没有 feed 的媒体，性价比最高。
+Google 新闻（中/英）是例外：它只给标题和媒体名，没有正文，链接还是自己的跳转链。所以它是**发现器不是内容源**——用来看到那 60 多家没直连订阅的媒体在写什么，`weight` 固定 0，进不了必看。查询里必须带 `when:7d`，否则返回的是按热度排的固定快照。
 
 **2. 榜单（平台替你筛，每天变）**
 - B站游戏区排行 `https://www.bilibili.com/v/popular/rank/game`（走浏览器，见第 5 步）
@@ -87,7 +87,7 @@ python scripts/radar.py fetch --days 7
 | `a` 可操作性 | 纯观点 | 有细节但要申请或付费 | 开源可跑、工具可试用、有具体数字 |
 | `n` 新颖度 | 旧闻重炒 | 跟进报道 | 首发或新版本 |
 
-来源权重 `weight` 脚本已给：GitHub / itch.io 2，行业媒体与 HN 1，聚合站（GameVibe、B站、Medium）0。聚合站只用来交叉验证，不能靠它抬分。
+来源权重 `weight` 脚本已给：GitHub / itch.io 2，行业媒体与 HN 1，聚合站（GameVibe、Google 新闻、B站、Medium）0。聚合站只用来交叉验证和发现，不能靠它抬分。
 
 总分 `total = 2a + n + weight`，满分 11，脚本自动算。必看门槛 7，分类列表门槛 5。
 
@@ -298,14 +298,17 @@ python scripts/radar.py fetch --watch   # 抓取时顺带跑
 - `weight`：0 = 聚合站，1 = 行业媒体/HN，2 = 一手（GitHub、itch.io）
 - `filter`：是否要求内容命中 AI 关键词
 - `need_game`：综合类站点（GameLook、触乐、机核、HN）必须同时命中游戏词，否则会混进无关 AI 新闻
+- `split_title`：标题形如「标题 - 媒体名」时，把媒体名从标题尾部剪掉
+- `use_outlet`：用 feed 里的 `<source>` 当署名，而不是源名；同时清空摘要（Google 新闻的 description 就是标题本身，留着是噪音），并跳过已直连订阅的媒体
 
 **已核实不可用的源，不要再加**：80.lv（返回拦截页）、Bluesky 公开搜索 API（403）、微博热搜（403）、36氪 feed（返回 HTML，不是 RSS）、dev.to AI 频道（几乎没游戏内容）、itch devlog（无有效 feed）、Medium 之外的大多数聚合站。
 
 Reddit 的 curl 直连是 403，但 `old.reddit.com` 走浏览器可以读，见第 6 步——不要因为它「不可用」就跳过，这是经验类内容的主渠道。
 
 **新增源的注意点**：
-- `split_title: true` 用来处理 Google 新闻那种「标题 - 媒体名」的格式，会把媒体名挪到摘要开头
-- 综合类站点必须设 `need_game: true`，否则「AI 引擎」「AI 上线」这类词会把无关新闻带进来
+- `split_title: true` 用来处理 Google 新闻那种「标题 - 媒体名」的格式
+- `use_outlet: true` 必须和 `split_title` 一起用，且只给聚合源开
+- 综合类站点必须设 `need_game: true`，否则「AI 引擎」「AI 上线」这类词会把无关新闻带进来。中文查询尤其别单写「AI 引擎」——火山引擎、光引擎、搜索引擎都会进来，实测 42 条里大半是无关的
 
 **清库重来**：`rm data/radar.db`，下次 fetch 会重新收集。`scores` 表也在这个库里，删掉等于清空趋势。
 

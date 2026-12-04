@@ -149,7 +149,7 @@ def child_attr(node, names, attr="href"):
 # ---------------------------------------------------------------- 抓取器
 
 def parse_feed(data):
-    """解析 RSS 2.0 / Atom，返回 [{title,url,published,excerpt}]"""
+    """解析 RSS 2.0 / Atom，返回 [{title,url,published,excerpt,outlet}]"""
     root = ET.fromstring(data)
     nodes = [n for n in root.iter() if local_name(n.tag) in ("item", "entry")]
     items = []
@@ -159,11 +159,32 @@ def parse_feed(data):
         published = (child_text(node, ("pubDate", "published", "updated", "date")))
         excerpt = strip_html(child_text(node, ("description", "summary",
                                                "content", "encoded")), 400)
+        # Google 新闻这类聚合源会带 <source> 媒体名，比从标题里猜可靠
+        outlet = strip_html(child_text(node, ("source",)), 60)
         if not title or not url:
             continue
         items.append({"title": title, "url": url, "published": published,
-                      "excerpt": excerpt})
+                      "excerpt": excerpt, "outlet": outlet})
     return items
+
+
+def is_subscribed(outlet, names):
+    """媒体名是否已经直连订阅，用于丢掉聚合源里的重复。
+
+    允许包含关系：Google 里的「机核GCORES」和订阅的「机核」是同一家。
+    中文名两个字就有意义，所以中文按 2 字、英文按 3 字起判。
+    """
+    o = (outlet or "").strip().lower()
+    if not o:
+        return False
+    for n in names:
+        n = (n or "").strip().lower()
+        if not n:
+            continue
+        min_len = 2 if re.search(r"[\u4e00-\u9fa5]", n) else 3
+        if o == n or (len(n) >= min_len and n in o) or (len(o) >= min_len and o in n):
+            return True
+    return False
 
 
 def fetch_rss(src, days):
@@ -171,14 +192,21 @@ def fetch_rss(src, days):
     items = parse_feed(data)
     out = []
     for it in items:
-        # Google 新闻的标题形如「标题 - 媒体名」，把媒体名挪到摘要前面
+        outlet = it.pop("outlet", "") or ""
         if src.get("split_title"):
-            title, sep, origin = it["title"].rpartition(" - ")
-            if sep and 0 < len(origin) <= 20:
-                it["title"] = title.strip()
-                it["excerpt"] = "[%s] %s" % (origin.strip(), it["excerpt"])
-        out.append({**it, "source": src["name"], "lang": src["lang"],
-                    "weight": src["weight"]})
+            tail = " - " + outlet if outlet else ""
+            if tail and it["title"].endswith(tail):
+                it["title"] = it["title"][:-len(tail)].strip()
+            else:
+                title, sep, origin = it["title"].rpartition(" - ")
+                if sep and 0 < len(origin) <= 20:
+                    it["title"] = title.strip()
+                    outlet = outlet or origin.strip()
+        if src.get("use_outlet"):
+            # 只有标题的索引源：描述就是标题本身，别拿它冒充摘要
+            it["excerpt"] = ""
+        out.append({**it, "source": outlet or src["name"], "outlet": outlet,
+                    "lang": src["lang"], "weight": src["weight"]})
     return out
 
 
@@ -336,6 +364,8 @@ def cmd_fetch(args):
         cmd_watch(args)
         print()
     sources = json.load(open(CONFIG, encoding="utf-8"))["sources"]
+    # 聚合源里如果出现已直连订阅的媒体，说明是重复，直接丢
+    subscribed = [s["name"] for s in sources if not s.get("use_outlet")]
     conn = db_connect()
     now = datetime.now()
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
@@ -359,10 +389,14 @@ def cmd_fetch(args):
             continue
 
         got = 0
+        skipped_sub = 0
         for it in items:
             raw_total += 1
             title = it["title"]
             if not title or not it["url"]:
+                continue
+            if src.get("use_outlet") and is_subscribed(it.get("outlet"), subscribed):
+                skipped_sub += 1
                 continue
             text = title + " " + it["excerpt"]
             if src.get("filter", True) and not hit_keywords(text, it["lang"]):
@@ -394,8 +428,11 @@ def cmd_fetch(args):
                 (key, tkey, title, canon_url(it["url"]), it["source"], it["lang"],
                  it["weight"], it["published"], now.isoformat(timespec="seconds"), ""))
         conn.commit()
-        stats.append({"source": src["name"], "fetched": len(items), "new": got})
-        print("  %-18s 抓到 %3d 条，新增 %3d 条" % (src["name"], len(items), got))
+        stats.append({"source": src["name"], "fetched": len(items), "new": got,
+                      "skipped": skipped_sub})
+        print("  %-18s 抓到 %3d 条，新增 %3d 条%s"
+              % (src["name"], len(items), got,
+                 "，跳过已订阅 %d 条" % skipped_sub if skipped_sub else ""))
 
     # 手动入库（inbox）：你随手存下来的链接，下次 fetch 自动带上
     if os.path.exists(INBOX):

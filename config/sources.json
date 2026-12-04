@@ -4,21 +4,23 @@
       "name": "Google新闻中文",
       "type": "rss",
       "lang": "zh",
-      "weight": 1,
+      "weight": 0,
       "filter": true,
       "need_game": true,
       "split_title": true,
-      "url": "https://news.google.com/rss/search?q=AI+%E6%B8%B8%E6%88%8F+OR+AI+%E5%BC%95%E6%93%8E&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+      "use_outlet": true,
+      "url": "https://news.google.com/rss/search?q=%22AI%E6%B8%B8%E6%88%8F%22+OR+%22%E6%B8%B8%E6%88%8F%2BAI%22+OR+%22AI%2B%E6%B8%B8%E6%88%8F%22+when%3A7d&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
     },
     {
       "name": "Google新闻英文",
       "type": "rss",
       "lang": "en",
-      "weight": 1,
+      "weight": 0,
       "filter": true,
       "need_game": true,
       "split_title": true,
-      "url": "https://news.google.com/rss/search?q=%22AI%22+game+development+OR+%22AI+games%22&hl=en-US&gl=US&ceid=US:en"
+      "use_outlet": true,
+      "url": "https://news.google.com/rss/search?q=%22AI%22+game+development+OR+%22AI+games%22+when%3A7d&hl=en-US&gl=US&ceid=US:en"
     },
     {
       "name": "游戏陀螺",
