@@ -333,6 +333,7 @@ def fetch_github(src, days):
                 "url": repo.get("html_url", ""),
                 "published": repo.get("pushed_at") or "",
                 "excerpt": strip_html(desc, 300),
+                "stars": stars,
                 "source": src["name"], "lang": src["lang"],
                 "weight": src["weight"],
             })
@@ -394,11 +395,12 @@ def db_connect():
         published TEXT, first_seen TEXT, pushed_at TEXT)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tkey ON items(title_key)")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
-    # 资料库列：评语与分档在 render 时写，excerpt 在 fetch 时写
+    # 资料库列：评语与分档在 render 时写，excerpt / stars 在 fetch 时写
     for name, decl in (("kind", "TEXT DEFAULT ''"),
                        ("reviewed_at", "TEXT"),
                        ("batch", "TEXT"),
                        ("excerpt", "TEXT DEFAULT ''"),
+                       ("stars", "INTEGER DEFAULT 0"),
                        ("summary", "TEXT DEFAULT ''"),
                        ("why", "TEXT DEFAULT ''"),
                        ("title_zh", "TEXT DEFAULT ''"),
@@ -436,22 +438,43 @@ def dominant_batch(conn, ids):
     return row[0] if row else ""
 
 
-def is_seen(conn, key, tkey, days=45):
+STAR_GROWTH = 5      # star 涨到上次评审时的几倍才重新进候选
+STAR_MIN_GAIN = 200  # 且至少涨这么多，避免 5→25 这种小数字翻倍
+
+
+def is_seen(conn, key, tkey, days=45, stars=0):
     """只有「评分过」的条目才算看过。
 
     抓取时就落库去重会让「抓了但会话中断没出报」的条目永久消失，所以以
     reviewed_at（render 时对 scored.json 里每条都写）为准，而不是抓取时间。
     被判 r=0 丢弃的条目同样算评审过，不会天天回来重打一遍分。
+
+    例外：GitHub 仓库 star 暴涨时重新进候选。id 只算 URL，一个仓库从 100 star
+    涨到 5000 star 也是同一个 id，不处理就永远只看得到它一次——而那正是它从
+    「玩具」变成「生产可用」的信号。
     """
     row = conn.execute(
-        "SELECT 1 FROM items WHERE id=? AND reviewed_at IS NOT NULL LIMIT 1",
+        "SELECT stars FROM items WHERE id=? AND reviewed_at IS NOT NULL LIMIT 1",
         (key,)).fetchone()
     if row:
-        return True
+        if not _star_grown(row[0], stars):
+            return True
+        # 涨够了：清掉 reviewed_at，让它重新进候选被重评
+        conn.execute("UPDATE items SET reviewed_at=NULL WHERE id=?", (key,))
+        conn.commit()
+        return False
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
     return conn.execute(
         "SELECT 1 FROM items WHERE title_key=? AND reviewed_at IS NOT NULL"
         " AND first_seen>? LIMIT 1", (tkey, cutoff)).fetchone() is not None
+
+
+def _star_grown(old, new):
+    """star 涨幅是否够重新评审。old 为 0（老库没记 star）时不算。"""
+    old, new = num(old), num(new)
+    if old <= 0 or new <= 0:
+        return False
+    return new >= old * STAR_GROWTH and new - old >= STAR_MIN_GAIN
 
 
 # ---------------------------------------------------------------- fetch
@@ -505,7 +528,8 @@ def cmd_fetch(args):
                 continue
             key = item_id(it["url"], title)
             tkey = title_key(title)
-            if not args.ignore_seen and is_seen(conn, key, tkey):
+            stars = num(it.get("stars"))
+            if not args.ignore_seen and is_seen(conn, key, tkey, stars=stars):
                 skipped_seen += 1
                 continue
             url = canon_url(it["url"])
@@ -523,12 +547,14 @@ def cmd_fetch(args):
             got += 1
             conn.execute(
                 "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,"
-                "weight,published,first_seen,excerpt,kind)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,'')",
+                "weight,published,first_seen,excerpt,stars,kind)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,'')",
                 (key, tkey, title, url, it["source"], it["lang"], it["weight"],
-                 published, batch_id, it["excerpt"]))
-            # 重新抓到的条目要更新批次，否则日报头部会指向更早那次
-            conn.execute("UPDATE items SET batch=? WHERE id=?", (batch_id, key))
+                 published, batch_id, it["excerpt"], stars))
+            # 重新抓到的条目要更新批次，否则日报头部会指向更早那次。
+            # star 也要更新——重评过一次后按新值判断，否则会反复重评。
+            conn.execute("UPDATE items SET batch=?,stars=? WHERE id=?",
+                         (batch_id, stars, key))
         conn.commit()
         parts = [p for p in PARTIAL_ERRORS if p["source"] == src["name"]]
         errors.extend(parts)

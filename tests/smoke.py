@@ -304,6 +304,35 @@ try:
                         radar.title_key("Test item")))
     check("同标题的其它链接也命中",
           radar.is_seen(conn, "other-id", radar.title_key("Test item")))
+
+    print("[8.1] GitHub star 暴涨重评")
+    gid = radar.item_id("https://github.com/o/r", "o/r ★100")
+    conn.execute("INSERT OR REPLACE INTO items(id,title_key,title,url,source,lang,"
+                 "weight,published,first_seen,reviewed_at,stars)"
+                 " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                 (gid, "or", "o/r ★100", "https://github.com/o/r", "GitHub", "en",
+                  2, "2026-11-20", "2026-11-20T00:00:00",
+                  "2026-11-20T00:00:00", 100))
+    conn.commit()
+    check("star 小涨不重评",
+          radar.is_seen(conn, gid, "or", stars=300))
+    check("star 翻倍但绝对值不够不重评",
+          radar.is_seen(conn, gid, "or", stars=250))
+    check("star 涨够 5 倍且够 200 才重评",
+          not radar.is_seen(conn, gid, "or", stars=600))
+    check("重评后 reviewed_at 被清掉",
+          conn.execute("SELECT reviewed_at FROM items WHERE id=?",
+                       (gid,)).fetchone()[0] is None)
+    # 老库升级前入库的条目 stars 是 0，没法判断涨幅，一律不重评
+    conn.execute("UPDATE items SET reviewed_at='2026-11-20T00:00:00',stars=0"
+                 " WHERE id=?", (gid,))
+    conn.commit()
+    check("老库没记 star（0）时不重评",
+          radar.is_seen(conn, gid, "or", stars=99999))
+    check("_star_grown 遇到 0 返回 False",
+          not radar._star_grown(0, 99999))
+    check("_star_grown 涨幅不够返回 False",
+          not radar._star_grown(1000, 3000))
     conn.close()
     radar.http_get = lambda *a, **k: feed
     radar.PARTIAL_ERRORS.clear()

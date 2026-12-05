@@ -2,7 +2,7 @@
 name: ai-game-radar
 description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「今天 AI 游戏有什么新东西」「AI 游戏情报」「AI 游戏日报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
 metadata:
-  version: 1.10.0
+  version: 1.11.0
   short-description: AI × 游戏开发日报
 ---
 
@@ -48,6 +48,8 @@ python scripts/radar.py fetch --days 7
 打印每个源「抓到 / 候选」的条数，写出 `data/candidates.jsonl` 与 `data/run.json`。报告头部要用的数字（本次抓到、候选、入选）`render` 会从 `run.json` 读，你不用记。
 
 跨次去重靠 `data/radar.db`：**只有评审过（`reviewed_at` 非空）的条目才算看过**，抓取时就落库去重会让「抓了但会话中断没出报」的条目永久消失。判过但没进报告的条目（包括按选题边界丢掉的）同样算评审过，不会天天回来重打一遍分。所以窗口大小由 `--days` 和库里已有记录共同决定。要全量重抓（比如口径变了要回溯重评）加 `--ignore-seen`。删掉旧报告不影响去重。
+
+GitHub 仓库是例外：star 涨到上次评审时的 5 倍且至少涨 200，会重新进候选被重评。`id` 只算 URL，不处理的话每个仓库只能看到一次。阈值在 `radar.py` 的 `STAR_GROWTH` / `STAR_MIN_GAIN`。
 
 `--days` 保持 7，不要因为「每天跑」就改小——窗口够大才能兜住源延迟和跨天发布，Reddit 周榜、B站常青教程、带数据的复盘都不是「昨天」发的。
 
