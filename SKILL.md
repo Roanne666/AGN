@@ -1,7 +1,9 @@
 ---
 name: ai-game-radar
 description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「这周 AI 游戏有什么新东西」「AI 游戏情报」「游戏 AI 周报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
-version: 1.5.0
+metadata:
+  version: 1.5.0
+  short-description: AI × 游戏开发日报
 ---
 
 # AI 游戏雷达
