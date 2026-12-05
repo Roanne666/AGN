@@ -2,7 +2,7 @@
 name: ai-game-radar
 description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「这周 AI 游戏有什么新东西」「AI 游戏情报」「游戏 AI 周报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
 metadata:
-  version: 1.8.0
+  version: 1.9.0
   short-description: AI × 游戏开发日报
 ---
 
@@ -26,6 +26,16 @@ Windows 上用 `python`；`python` 不可用时改用 `py -3`。
 代码在 skill 目录，产物在用户目录（Windows 即 `%LOCALAPPDATA%\ai-game-radar`，可用 `AGN_HOME` 覆盖）。下面说的 `data/...`、`out/...` 都指产物目录下的路径，不确定在哪就跑 `python scripts/radar.py paths`。
 
 ## 执行流程
+
+### 0. 首次使用先自检
+
+**产物目录里还没有 `data/radar.db` 就是首次使用**（跑过一期就会建库）。第一次跑之前先按 [references/首次自检.md](references/首次自检.md) 逐项查完，不能直接开抓。
+
+自检查的是环境和账号权限：Python 版本、产物目录能不能写、脚本是否完好、GitHub 凭证、浏览器后端是否连上、B站 / 小红书 / Reddit 的登录态。
+
+**发现账号或权限问题就停下来告诉用户，等用户处理完再开始**——登录、授权、装浏览器后端这类事只有用户能做，你替不了，也不许绕过：不要自己切浏览器后端、不要自己装依赖、不要自己登录、不要因为某个渠道没权限就跳过它然后声称跑完了。
+
+环境本身没问题（Python 版本对、目录可写、测试通过）就直接往下走，不用逐项汇报。
 
 ### 1. 抓取
 
@@ -69,6 +79,7 @@ python scripts/radar.py render
 
 ## 硬规则
 
+- **首次使用先自检**：产物目录没有 `data/radar.db` 就是首次。自检没过完不要开抓；账号和权限问题必须和用户处理完才能开始，不许自己绕过（不切后端、不装依赖、不代登录）。
 - **每期所有渠道都要跑**：脚本源 + 浏览器渠道清单里的每一条。跑不到要说明原因，不许静默跳过。
 - **收尾必须关标签页**：只关 `owner: cindy` 的，不碰 `owner: user` 的。交付消息发出前做完，别让浏览器留一堆 Reddit / B站 页签。
 - 只收「帮你做游戏」的内容。AI 玩游戏、装进现成游戏给玩家用的 mod 一律不收。
@@ -78,6 +89,7 @@ python scripts/radar.py render
 
 ## 什么时候读哪个 reference
 
+- 首次使用、环境或账号权限有问题 → [references/首次自检.md](references/首次自检.md)
 - 判断一条内容该不该收 → [references/选题边界.md](references/选题边界.md)
 - 打分、写 `scored.json`、交付报告 → [references/评分与产出.md](references/评分与产出.md)
 - 加源、改 `config/sources.json`、排查抓取失败 → [references/信源.md](references/信源.md)
