@@ -161,7 +161,7 @@ try:
     check("聚合站高分不进必看", "C 聚合站高分" not in md.split("## 必看")[1].split("## ")[0])
     check("weight0 不进必看", "D 手动渠道" not in md.split("## 必看")[1].split("## ")[0])
     check("补课独立成段", "## 补课（手动补充，不限时间窗）" in md and "E 的中文标题" in md)
-    check("本周判断写入", "## 本周判断" in md)
+    check("本期要点写入", "## 本期要点" in md)
     check("头部数字来自本次 run.json", "本次抓到 10 条" in md and "候选 4 条" in md)
 
     conn = sqlite3.connect(radar.DB)
@@ -185,8 +185,9 @@ try:
     conn.close()
 
     html5 = open(os.path.splitext(md_path)[0] + ".html", encoding="utf-8").read()
-    check("md 首行格式未变", md.splitlines()[0].startswith("# AI 游戏雷达 · 2026-12-04（近"),
+    check("md 首行只写日期", md.splitlines()[0] == "# AI 游戏雷达 · 2026-12-04",
           md.splitlines()[0])
+    check("头部不强调增量", "已评审跳过" not in md)
     check("html 条目数与入选一致", html5.count("data-tier=") == 4, html5.count("data-tier="))
     check("html 含必看与分类区块", "必看" in html5 and "技术与工具链" in html5)
     check("必看用 feature 卡", html5.count('class="feat"') == 1)

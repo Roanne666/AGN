@@ -725,7 +725,7 @@ def build_report(args):
 
 def write_markdown(model, path):
     day, meta = model["day"], model["meta"]
-    lines = ["# AI 游戏雷达 · %s（近 %s 天）" % (day, meta.get("days", "?")), ""]
+    lines = ["# AI 游戏雷达 · %s" % day, ""]
     if meta:
         parts = ["采集 %d 个源" % len(meta.get("sources", []))]
         if meta.get("raw"):
@@ -740,7 +740,7 @@ def write_markdown(model, path):
 
     overview = model["overview"]
     if overview:
-        lines.append("## 本周判断")
+        lines.append("## 本期要点")
         lines.append("")
         for line in overview:
             lines.append(line if line.lstrip().startswith(("-", ">", "*")) else "- " + line)
@@ -936,10 +936,10 @@ def render_html(model, path):
         return ""
     tpl = open(TEMPLATE, encoding="utf-8").read()
     meta = model["meta"]
-    title = "AI 游戏雷达 · %s（近 %s 天）" % (model["day"], meta.get("days", "?"))
+    title = "AI 游戏雷达 · %s" % model["day"]
 
     # ---- 导航 ----
-    nav = [("s-overview", "本周判断", None),
+    nav = [("s-overview", "本期要点", None),
            ("s-must", "必看", len(model["must"]))]
     for topic, name in TOPIC_TITLES:
         group = [x for x in model["mid"] if x["topic"] == topic]
@@ -958,9 +958,9 @@ def render_html(model, path):
                         % (sid, esc(name), badge))
     nav_html.append('    </ul>')
 
-    # ---- hero：本周判断 + 抓取漏斗 ----
+    # ---- hero：本期要点 + 抓取漏斗 ----
     hero = ['    <section class="hero" id="s-overview">',
-            '      <p class="kicker">AI GAME RADAR · 近 %s 天</p>' % esc(meta.get("days", "?")),
+            '      <p class="kicker">AI GAME RADAR</p>',
             '      <h1>AI 游戏雷达 · %s</h1>' % esc(model["day"])]
     sub = ["采集 %d 个源" % len(meta.get("sources", []))]
     if meta.get("at"):
