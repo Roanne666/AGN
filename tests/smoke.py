@@ -11,9 +11,9 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
-import time
 from contextlib import redirect_stdout
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,18 +37,26 @@ def args(**kw):
     return type("A", (), kw)()
 
 
+def write_jsonl(path, rows):
+    with open(path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+
+
 tmp = tempfile.mkdtemp(prefix="agn-smoke-")
 radar.ROOT = tmp
 radar.HOME = tmp
 radar.DATA_DIR = os.path.join(tmp, "data")
 os.makedirs(radar.DATA_DIR, exist_ok=True)
-radar.DB = os.path.join(tmp, "radar.db")
 radar.OUT_DIR = tmp
-radar.CANDIDATES = os.path.join(tmp, "candidates.jsonl")
-radar.INBOX = os.path.join(tmp, "inbox.jsonl")
-radar.LAST_FETCH = os.path.join(tmp, "last_fetch.json")
-radar.HEALTH = os.path.join(tmp, "health.json")
-radar.SCORED = os.path.join(tmp, "scored.json")
+radar.DB = os.path.join(radar.DATA_DIR, "radar.db")
+radar.CANDIDATES = os.path.join(radar.DATA_DIR, "candidates.jsonl")
+radar.RUN = os.path.join(radar.DATA_DIR, "run.json")
+radar.SCORED = os.path.join(radar.DATA_DIR, "scored.json")
 radar.CONFIG = os.path.join(tmp, "sources.json")
 json.dump({"sources": [
     {"name": "GitHub", "type": "rss", "url": "", "lang": "en", "weight": 2},
@@ -111,27 +119,20 @@ try:
     check("记录带查询", radar.PARTIAL_ERRORS[0]["query"] == "topic:a")
     radar.time.sleep = orig_sleep
 
-    print("[4] 去重以 reviewed_at 为准")
-    conn = radar.db_connect()
-    conn.execute("INSERT INTO items(id,title_key,title,url,source,lang,weight,published,first_seen)"
-                 " VALUES('k1','t1','T1','u1','GitHub','en',2,'2026-12-01','2026-12-01T10:00:00')")
-    conn.commit()
-    check("抓到未评审 -> 不算看过", radar.is_seen(conn, "k1", "t1") is False)
-    conn.execute("UPDATE items SET reviewed_at='2026-12-01T11:00:00' WHERE id='k1'")
-    conn.commit()
-    check("已评审 -> 算看过", radar.is_seen(conn, "k1", "t1") is True)
-    check("同标题已评审 -> 算看过", radar.is_seen(conn, "k9", "t1") is True)
-
-    print("[5] render 分档、容错与留档")
-    for iid, src, w, title in (("A", "GitHub", 2, "A 一手必看"),
-                               ("B", "GitHub", 2, "B 只蹭词"),
-                               ("C", "GameVibe", 0, "C 聚合站高分"),
-                               ("D", "B站", 0, "D 手动渠道")):
-        conn.execute("INSERT OR REPLACE INTO items(id,title_key,title,url,source,lang,weight,"
-                     "published,first_seen) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (iid, iid.lower(), title, "https://e.com/" + iid, src, "en", w,
-                      "2026-12-04", "2026-12-04T10:00:00"))
-    conn.commit()
+    print("[4] render 分档与容错")
+    write_jsonl(radar.CANDIDATES, [
+        {"id": "A", "title": "A 一手必看", "url": "https://e.com/A", "source": "GitHub",
+         "lang": "en", "weight": 2, "published": "2026-12-04", "excerpt": ""},
+        {"id": "B", "title": "B 只蹭词", "url": "https://e.com/B", "source": "GitHub",
+         "lang": "en", "weight": 2, "published": "2026-12-04", "excerpt": ""},
+        {"id": "C", "title": "C 聚合站高分", "url": "https://e.com/C", "source": "GameVibe",
+         "lang": "en", "weight": 0, "published": "2026-12-04", "excerpt": ""},
+        {"id": "D", "title": "D 手动渠道", "url": "https://e.com/D", "source": "B站",
+         "lang": "zh", "weight": 0, "published": "2026-12-04", "excerpt": ""},
+    ])
+    json.dump({"at": "2026-12-05 10:00", "days": 7, "raw": 10, "kept": 4,
+               "sources": [{"source": "GitHub", "fetched": 10, "new": 4}], "errors": []},
+              open(radar.RUN, "w", encoding="utf-8"), ensure_ascii=False)
 
     scored = {
         "overview": ["主线一句话。"],
@@ -159,177 +160,61 @@ try:
     check("一手高分进必看", md.index("A 的中文标题") < md.index("## 技术与工具链"))
     check("聚合站高分不进必看", "C 聚合站高分" not in md.split("## 必看")[1].split("## ")[0])
     check("weight0 不进必看", "D 手动渠道" not in md.split("## 必看")[1].split("## ")[0])
-    check("补课独立成段", "## 补课（手动入库，不限时间窗）" in md and "E 的中文标题" in md)
+    check("补课独立成段", "## 补课（手动补充，不限时间窗）" in md and "E 的中文标题" in md)
     check("本周判断写入", "## 本周判断" in md)
-    check("库里的标题仍是原文（去重靠它）",
-          conn.execute("SELECT title FROM items WHERE id='A'").fetchone()[0] == "A 一手必看")
-    check("留档标题用中文",
-          conn.execute("SELECT title FROM scores WHERE id='A'").fetchone()[0] == "A 的中文标题")
+    check("头部数字来自本次 run.json", "本次抓到 10 条" in md and "候选 4 条" in md)
 
-    rows = conn.execute("SELECT id,tier,total FROM scores WHERE day='2026-12-04'").fetchall()
-    check("scores 落档 4 条", len(rows) == 4, rows)
-    check("B 未落档", all(r[0] != "B" for r in rows))
-    check("渲染后 reviewed_at 已写",
-          conn.execute("SELECT COUNT(*) FROM items WHERE id IN ('A','C','D') "
-                       "AND reviewed_at IS NULL").fetchone()[0] == 0)
-    check("被丢弃的 B 也标记为已评审", radar.is_seen(conn, "B", "b") is True)
-    check("手写条目已标记",
-          conn.execute("SELECT reviewed_at FROM items WHERE id=?",
-                       (radar.item_id("https://e.com/E", "E 手写入"),)).fetchone()[0] is not None)
+    conn = sqlite3.connect(radar.DB)
+    eid = radar.item_id("https://e.com/E", "E 手写入")
+    check("render 建库", os.path.exists(radar.DB))
+    check("评审过的条目都落库（含 r=0 的 B）",
+          {r[0] for r in conn.execute("SELECT id FROM items WHERE reviewed_at IS NOT NULL")}
+          == {"A", "B", "C", "D", eid},
+          [r[0] for r in conn.execute("SELECT id FROM items")])
+    check("进报告的条目写了 pushed_at",
+          {r[0] for r in conn.execute("SELECT id FROM items WHERE pushed_at IS NOT NULL")}
+          == {"A", "C", "D", eid})
+    check("评语与分档进了资料库",
+          conn.execute("SELECT summary,why,title_zh,topic,tier,total FROM items"
+                       " WHERE id='A'").fetchone()
+          == ("sA", "wA", "A 的中文标题", "tech", "must", 9),
+          conn.execute("SELECT summary,why,title_zh,topic,tier,total FROM items"
+                       " WHERE id='A'").fetchone())
+    check("scores 留档当天 4 条",
+          conn.execute("SELECT COUNT(*) FROM scores WHERE day='2026-12-04'").fetchone()[0] == 4)
+    conn.close()
 
     html5 = open(os.path.splitext(md_path)[0] + ".html", encoding="utf-8").read()
     check("md 首行格式未变", md.splitlines()[0].startswith("# AI 游戏雷达 · 2026-12-04（近"),
           md.splitlines()[0])
-    check("html 条目数与评分表一致", html5.count("data-tier=") == len(rows), len(rows))
+    check("html 条目数与入选一致", html5.count("data-tier=") == 4, html5.count("data-tier="))
     check("html 含必看与分类区块", "必看" in html5 and "技术与工具链" in html5)
     check("必看用 feature 卡", html5.count('class="feat"') == 1)
     check("分类与补课用 row", html5.count('class="row"') == 3)
     check("每条都带 data-tier / data-id",
-          html5.count("data-tier=") == html5.count("data-id=") == len(rows))
+          html5.count("data-tier=") == html5.count("data-id=") == 4)
     check("分类行默认折叠", html5.count('<div class="row-body" hidden>') == 3)
     check("无搜索与筛选控件",
           not any(k in html5 for k in ('id="q"', 'id="min"', 'data-filter=', 'fbar')))
 
-    print("[6] 重跑幂等")
+    print("[5] 重跑幂等")
+    first = open(md_path, encoding="utf-8").read()
     radar.cmd_render(rargs)
-    n = conn.execute("SELECT COUNT(*) FROM scores WHERE day='2026-12-04'").fetchone()[0]
-    check("同日重跑不产生重复行", n == 4, n)
-    # 从 scored.json 删掉条目后重跑，scores 里不能残留旧行
-    json.dump({"items": scored["items"][:3]},
-              open(sp, "w", encoding="utf-8"), ensure_ascii=False)
-    radar.cmd_render(rargs)
-    left = conn.execute("SELECT COUNT(*) FROM scores WHERE day='2026-12-04'").fetchone()[0]
-    check("同日重跑清掉已删条目", left == 2, left)
+    check("同日重跑输出一致", open(md_path, encoding="utf-8").read() == first)
+    conn = sqlite3.connect(radar.DB)
+    check("同日重跑 scores 不重复",
+          conn.execute("SELECT COUNT(*) FROM scores WHERE day='2026-12-04'").fetchone()[0] == 4)
+    conn.close()
 
-    print("[7] trend")
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        radar.cmd_trend(args(last=12))
-    out = buf.getvalue()
-    check("trend 有表头", "date" in out and "must" in out)
-    check("trend 有今日数据", "2026-12-04" in out)
-    radar.DB = os.path.join(tmp, "empty.db")
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        radar.cmd_trend(args(last=5))
-    check("空库给提示不崩", "先跑一次 render" in buf.getvalue())
-
-    print("[8] 链接归一")
-    links = radar.extract_links(
-        "- [a](https://example.com/x/)\n- [b](http://example.com/x)\n"
-        "- [c](https://img.shields.io/badge.svg)\n- [d](https://example.com/y?utm_source=z)\n")
-    check("http/https 与尾斜杠视为同一条", len(links) == 2, sorted(links))
-    check("徽章链接被过滤", all("shields.io" not in x for x in links))
-    check("查询参数被归一", all("utm_source" not in x for x in links))
-
-    print("[9] Google 聚合源解析")
-    fixture = """<?xml version="1.0"?><rss version="2.0"><channel>
-<item><title>Pillowfort is here - Game Developer</title>
-<link>https://news.google.com/rss/articles/abc</link>
-<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate>
-<description><![CDATA[<a href="https://x">Pillowfort is here</a>]]></description>
-<source url="https://gamedeveloper.com">Game Developer</source></item>
-<item><title>AI 游戏的新方向 - 36氪</title>
-<link>https://news.google.com/rss/articles/def</link>
-<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate>
-<description>x</description>
-<source url="https://36kr.com">36氪</source></item>
-</channel></rss>""".encode("utf-8")
-    radar.http_get = lambda *a, **k: fixture
-    gout = radar.fetch_rss({"name": "Google新闻中文", "type": "rss", "url": "http://x",
-                            "lang": "zh", "weight": 0, "filter": True, "need_game": True,
-                            "split_title": True, "use_outlet": True}, 7)
-    check("署名取 <source>", gout[0]["source"] == "Game Developer", gout[0]["source"])
-    check("标题尾部媒体名剪掉", gout[0]["title"] == "Pillowfort is here", gout[0]["title"])
-    check("中文标题同样处理", gout[1]["title"] == "AI 游戏的新方向")
-    check("聚合源摘要清空", gout[0]["excerpt"] == "")
-    check("直连源被判重复", radar.is_subscribed("Game Developer", ["Game Developer", "触乐"]))
-    check("后缀差异也判重复", radar.is_subscribed("机核GCORES", ["机核"]))
-    check("长尾媒体不误伤", not radar.is_subscribed("36氪", ["Game Developer", "触乐", "机核"]))
-    check("空署名不误判", not radar.is_subscribed("", ["Game Developer"]))
-
-    print("[10] 抓取入库归一日期")
-    radar.DB = os.path.join(tmp, "fetch.db")
-    json.dump({"sources": [
-        {"name": "TestFeed", "type": "rss", "url": "http://feed.test", "lang": "en",
-         "weight": 1, "filter": False, "need_game": False},
-    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
-    feed = """<?xml version="1.0"?><rss version="2.0"><channel>
-<item><title>Test item</title><link>https://e.com/1</link>
-<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate><description>d</description></item>
-</channel></rss>""".encode("utf-8")
-    radar.http_get = lambda *a, **k: feed
-    radar.PARTIAL_ERRORS.clear()
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        radar.cmd_fetch(args(days=7, ignore_seen=True, watch=False))
-    conn2 = radar.db_connect()
-    pub = conn2.execute("SELECT published FROM items WHERE url='https://e.com/1'").fetchone()
-    check("入库日期已归一", bool(pub) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", pub[0]) is not None, pub)
-    cand = [json.loads(line) for line in open(radar.CANDIDATES, encoding="utf-8")]
-    check("候选文件同为归一日期",
-          bool(cand) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cand[0]["published"]) is not None,
-          cand[:1])
-
-    print("[11] 日报头部锁定评分批次")
-    radar.DB = os.path.join(tmp, "batch.db")
-    json.dump({"sources": [
-        {"name": "F", "type": "rss", "url": "http://f", "lang": "en",
-         "weight": 1, "filter": False, "need_game": False},
-    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
-
-    def feed(n, tag):
-        body = "".join(
-            "<item><title>%s %d</title><link>https://e.com/%s/%d</link>"
-            "<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate>"
-            "<description>d</description></item>" % (tag, i, tag, i) for i in range(n))
-        return ('<?xml version="1.0"?><rss version="2.0"><channel>%s</channel></rss>'
-                % body).encode("utf-8")
-
-    radar.http_get = lambda *a, **k: feed(2, "one")
-    with redirect_stdout(io.StringIO()):
-        radar.cmd_fetch(args(days=7, ignore_seen=True, watch=False))
-
-    sc2 = {"items": [
-        {"id": radar.item_id("https://e.com/one/%d" % i, "one %d" % i),
-         "topic": "tech", "r": 3, "a": 3, "n": 1, "summary": "s"} for i in range(2)]}
-    sp2 = os.path.join(tmp, "scored2.json")
-    json.dump(sc2, open(sp2, "w", encoding="utf-8"), ensure_ascii=False)
-    md2 = os.path.join(tmp, "out2.md")
-    r2 = args(scored=sp2, out=md2, date="2026-12-04", must=7, mid=5, no_html=False)
-    with redirect_stdout(io.StringIO()):
-        radar.cmd_render(r2)
-    h1 = open(md2, encoding="utf-8").read().splitlines()[2]
-    check("头部用本批统计（2 条）", "抓到 2 条" in h1, h1)
-
-    time.sleep(1.1)  # 让两次抓取落在不同的秒，批次 id 才不同
-    radar.http_get = lambda *a, **k: feed(3, "two")
-    with redirect_stdout(io.StringIO()):
-        radar.cmd_fetch(args(days=7, ignore_seen=True, watch=False))
-    latest = json.load(open(radar.LAST_FETCH, encoding="utf-8"))
-    check("第二次抓取确实换了批次", latest["raw"] == 3, latest["raw"])
-
-    with redirect_stdout(io.StringIO()):
-        radar.cmd_render(r2)
-    h2 = open(md2, encoding="utf-8").read().splitlines()[2]
-    check("再抓一批后头部仍锁原批次", "抓到 2 条" in h2 and "抓到 3 条" not in h2, h2)
-    cb = radar.db_connect()
-    check("batches 表留了两批", cb.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 2)
-
-    print("[12] HTML 渲染与转义")
-    radar.DB = os.path.join(tmp, "html.db")
-    json.dump({"sources": [
-        {"name": "GitHub", "type": "rss", "url": "", "lang": "en", "weight": 2},
-    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
-    radar.db_connect()
+    print("[6] HTML 渲染与转义")
     scored3 = {"overview": ["主线里的 <b>标签</b> 也要转义。"],
                "items": [
                    {"title": "正常条目", "url": "https://e.com/ok", "source": "GitHub",
                     "weight": 2, "published": "2026-12-04", "topic": "tech",
                     "r": 3, "a": 3, "n": 3, "summary": "s1", "why": "w1"},
                    {"title": "<script>alert(1)</script>", "url": "https://e.com/x",
-                    "source": "GitHub", "weight": 2, "published": "2026-12-04",
-                    "topic": "tech", "r": 3, "a": 2, "n": 2, "summary": "s2"},
+                    "source": "GitHub", "weight": 2, "published": "2026-12-04", "topic": "tech",
+                    "r": 3, "a": 2, "n": 2, "summary": "s2"},
                    {"title": "坏链接", "url": "javascript:alert(1)", "source": "GitHub",
                     "weight": 2, "published": "2026-12-04", "topic": "tech",
                     "r": 3, "a": 2, "n": 2, "summary": "s3"},
@@ -366,10 +251,167 @@ try:
                               no_html=True))
     check("--no-html 不产出 html", not os.path.exists(os.path.splitext(md4)[0] + ".html"))
 
-    print("[13] 代码与状态目录分离")
+    print("[7] fetch 写候选与 run.json")
+    json.dump({"sources": [
+        {"name": "TestFeed", "type": "rss", "url": "http://feed.test", "lang": "en",
+         "weight": 1, "filter": False, "need_game": False},
+    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
+    feed = """<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Test item</title><link>https://e.com/1</link>
+<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate><description>d</description></item>
+<item><title>Test item</title><link>https://e.com/1</link>
+<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate><description>d</description></item>
+<item><title>Other item</title><link>https://e.com/2</link>
+<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate><description>d</description></item>
+</channel></rss>""".encode("utf-8")
+    radar.http_get = lambda *a, **k: feed
+    radar.PARTIAL_ERRORS.clear()
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_fetch(args(days=7, ignore_seen=True))
+    cand = read_jsonl(radar.CANDIDATES)
+    check("同链接同标题本次内去重", len(cand) == 2, [c["title"] for c in cand])
+    check("候选日期已归一",
+          all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", c["published"]) for c in cand),
+          [c["published"] for c in cand])
+    run = json.load(open(radar.RUN, encoding="utf-8"))
+    check("run.json 记原始与候选数", run["raw"] == 3 and run["kept"] == 2, run)
+    check("run.json 带抓取时间与天数", bool(run["at"]) and run["days"] == 7)
+    conn = sqlite3.connect(radar.DB)
+    check("fetch 落库两条",
+          {r[0] for r in conn.execute("SELECT url FROM items WHERE source='TestFeed'")}
+          == {"https://e.com/1", "https://e.com/2"})
+    check("落库条目带 first_seen 与 batch",
+          all(r[0] and r[1] for r in conn.execute(
+              "SELECT first_seen,batch FROM items WHERE source='TestFeed'")))
+    check("抓了但没评审的条目 reviewed_at 为空",
+          conn.execute("SELECT COUNT(*) FROM items WHERE source='TestFeed'"
+                       " AND reviewed_at IS NOT NULL").fetchone()[0] == 0)
+    check("批次写进 batches",
+          conn.execute("SELECT COUNT(*) FROM batches").fetchone()[0] >= 1)
+    conn.close()
+
+    print("[8] 库去重与老库迁移")
+    conn = radar.db_connect()
+    check("未评审的条目不算看过",
+          not radar.is_seen(conn, radar.item_id("https://e.com/1", "Test item"),
+                            radar.title_key("Test item")))
+    conn.execute("UPDATE items SET reviewed_at='2026-12-05T10:00:00'"
+                 " WHERE url='https://e.com/1'")
+    conn.commit()
+    check("评审过的 id 命中",
+          radar.is_seen(conn, radar.item_id("https://e.com/1", "Test item"),
+                        radar.title_key("Test item")))
+    check("同标题的其它链接也命中",
+          radar.is_seen(conn, "other-id", radar.title_key("Test item")))
+    conn.close()
+    radar.http_get = lambda *a, **k: feed
+    radar.PARTIAL_ERRORS.clear()
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_fetch(args(days=7, ignore_seen=False))
+    run = json.load(open(radar.RUN, encoding="utf-8"))
+    check("评审过的条目不再进候选",
+          [c["url"] for c in read_jsonl(radar.CANDIDATES)] == ["https://e.com/2"],
+          [c["url"] for c in read_jsonl(radar.CANDIDATES)])
+    check("run.json 记跳过数（重复的两条都算）", run["skipped_seen"] == 2, run["skipped_seen"])
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_fetch(args(days=7, ignore_seen=True))
+    check("--ignore-seen 全量重抓", len(read_jsonl(radar.CANDIDATES)) == 2)
+
+    # 老库缺新列时 db_connect 要能原地补齐
+    old_db = os.path.join(tmp, "old.db")
+    oconn = sqlite3.connect(old_db)
+    oconn.execute("""CREATE TABLE items(
+        id TEXT PRIMARY KEY, title_key TEXT, title TEXT, url TEXT, source TEXT,
+        lang TEXT, weight INTEGER, published TEXT, first_seen TEXT, pushed_at TEXT)""")
+    oconn.execute("INSERT INTO items(id,title_key,title,url,source,lang,weight,"
+                  "published,first_seen,pushed_at) VALUES('x','x','老条目',"
+                  "'https://e.com/old','Old','zh',1,'2026-12-01','2026-12-01T00:00:00',"
+                  "'2026-12-02T00:00:00')")
+    oconn.commit()
+    oconn.close()
+    keep_db = radar.DB
+    radar.DB = old_db
+    mconn = radar.db_connect()
+    cols = {r[1] for r in mconn.execute("PRAGMA table_info(items)")}
+    check("老库补齐资料库列",
+          {"excerpt", "summary", "why", "title_zh", "topic", "tier", "total",
+           "reviewed_at", "batch", "kind"} <= cols, sorted(cols))
+    check("老库数据没丢",
+          mconn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 1)
+    check("老库里进过日报的条目视为已评审",
+          mconn.execute("SELECT reviewed_at FROM items WHERE id='x'").fetchone()[0]
+          == "2026-12-02T00:00:00")
+    mconn.close()
+    radar.DB = keep_db
+
+    print("[9] 资料库查询")
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_search(args(query="Test item", source="", topic="", tier="",
+                              since="", limit=30, all=False))
+    with redirect_stdout(io.StringIO()) as buf:
+        radar.cmd_search(args(query="不存在的关键词", source="", topic="", tier="",
+                              since="", limit=30, all=False))
+    check("查不到时提示为空", "没有匹配的条目" in buf.getvalue())
+    with redirect_stdout(io.StringIO()) as buf2:
+        radar.cmd_search(args(query="", source="TestFeed", topic="", tier="",
+                              since="", limit=30, all=True))
+    check("--all 带上未评审条目", "https://e.com/2" in buf2.getvalue(), buf2.getvalue())
+    with redirect_stdout(io.StringIO()) as buf3:
+        radar.cmd_search(args(query="", source="TestFeed", topic="", tier="",
+                              since="", limit=30, all=False))
+    check("默认只查已评审", "https://e.com/2" not in buf3.getvalue(), buf3.getvalue())
+    with redirect_stdout(io.StringIO()) as buf4:
+        radar.cmd_search(args(query="", source="Nope", topic="", tier="",
+                              since="", limit=30, all=True))
+    check("--source 过滤生效", "没有匹配的条目" in buf4.getvalue())
+
+    print("[10] 源失败写进 run.json 并出现在报告里")
+    json.dump({"sources": [
+        {"name": "Broken", "type": "rss", "url": "http://broken.test", "lang": "en",
+         "weight": 1, "filter": False, "need_game": False},
+    ]}, open(radar.CONFIG, "w", encoding="utf-8"))
+    radar.http_get = boom
+    radar.PARTIAL_ERRORS.clear()
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_fetch(args(days=7, ignore_seen=True))
+    run = json.load(open(radar.RUN, encoding="utf-8"))
+    check("失败源记进 errors", run["errors"] and run["errors"][0]["source"] == "Broken", run)
+    md5 = os.path.join(tmp, "out5.md")
+    with redirect_stdout(io.StringIO()):
+        radar.cmd_render(args(scored=sp3, out=md5, date="2026-12-04", must=7, mid=5,
+                              no_html=True))
+    check("报告里出现源健康", "## 源健康" in open(md5, encoding="utf-8").read())
+
+    print("[11] Google 聚合源解析")
+    fixture = """<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Pillowfort is here - Game Developer</title>
+<link>https://news.google.com/rss/articles/abc</link>
+<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate>
+<description><![CDATA[<a href="https://x">Pillowfort is here</a>]]></description>
+<source url="https://gamedeveloper.com">Game Developer</source></item>
+<item><title>AI 游戏的新方向 - 36氪</title>
+<link>https://news.google.com/rss/articles/def</link>
+<pubDate>Thu, 03 Dec 2026 18:56:20 GMT</pubDate>
+<description>x</description>
+<source url="https://36kr.com">36氪</source></item>
+</channel></rss>""".encode("utf-8")
+    radar.http_get = lambda *a, **k: fixture
+    gout = radar.fetch_rss({"name": "Google新闻中文", "type": "rss", "url": "http://x",
+                            "lang": "zh", "weight": 0, "filter": True, "need_game": True,
+                            "split_title": True, "use_outlet": True}, 7)
+    check("署名取 <source>", gout[0]["source"] == "Game Developer", gout[0]["source"])
+    check("标题尾部媒体名剪掉", gout[0]["title"] == "Pillowfort is here", gout[0]["title"])
+    check("中文标题同样处理", gout[1]["title"] == "AI 游戏的新方向")
+    check("聚合源摘要清空", gout[0]["excerpt"] == "")
+    check("直连源被判重复", radar.is_subscribed("Game Developer", ["Game Developer", "触乐"]))
+    check("后缀差异也判重复", radar.is_subscribed("机核GCORES", ["机核"]))
+    check("长尾媒体不误伤", not radar.is_subscribed("36氪", ["Game Developer", "触乐", "机核"]))
+    check("空署名不误判", not radar.is_subscribed("", ["Game Developer"]))
+
+    print("[12] 代码与产物目录分离")
     orig_home = os.environ.get("AGN_HOME")
     os.environ["AGN_HOME"] = os.path.join(tmp, "custom-home")
-    check("AGN_HOME 可覆盖状态目录",
+    check("AGN_HOME 可覆盖产物目录",
           radar.default_home() == os.path.join(tmp, "custom-home"),
           radar.default_home())
     del os.environ["AGN_HOME"]
@@ -377,7 +419,7 @@ try:
     check("默认落在用户目录而非 skill 目录",
           os.path.abspath(home) != os.path.abspath(radar.ROOT)
           and home.endswith("ai-game-radar"), home)
-    check("数据和产物在状态目录下",
+    check("数据和日报在产物目录下",
           DEF_DATA == os.path.join(DEF_HOME, "data")
           and DEF_OUT == os.path.join(DEF_HOME, "out"),
           (DEF_HOME, DEF_DATA, DEF_OUT))

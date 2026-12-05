@@ -2,14 +2,18 @@
 # -*- coding: utf-8 -*-
 """AI 游戏雷达：采集 AI x 游戏开发资讯，产出候选列表与日报。零第三方依赖。
 
-代码在 skill 目录，状态与产物在用户目录（默认 %LOCALAPPDATA%\\ai-game-radar，
+代码在 skill 目录，产物在用户目录（默认 %LOCALAPPDATA%\\ai-game-radar，
 可用 AGN_HOME 覆盖）。
+
+`data/radar.db` 是唯一的账本兼资料库：fetch 落库，render 标记已评审并留档评分。
+去重以 reviewed_at 为准——抓了但会话中断没出报的条目不会永久消失。
 
 用法:
     python scripts/radar.py fetch --days 7
     python scripts/radar.py render
+    python scripts/radar.py search "MCP"
     python scripts/radar.py trend --last 12
-    python scripts/radar.py paths          # 看状态目录在哪
+    python scripts/radar.py paths          # 看产物目录在哪
 """
 
 import argparse
@@ -29,8 +33,9 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 
+
 def default_home():
-    """状态与产物的落点：跟其他桌面软件一样放用户目录，不塞进代码仓库。
+    """产物的落点：跟其他桌面软件一样放用户目录，不塞进代码仓库。
 
     AGN_HOME 可覆盖；Windows 用 %LOCALAPPDATA%，其余平台用 ~/.local/share。
     """
@@ -52,13 +57,10 @@ DATA_DIR = os.path.join(HOME, "data")
 OUT_DIR = os.path.join(HOME, "out")
 DB = os.path.join(DATA_DIR, "radar.db")
 CANDIDATES = os.path.join(DATA_DIR, "candidates.jsonl")
-INBOX = os.path.join(DATA_DIR, "inbox.jsonl")
-WATCH_DIR = os.path.join(DATA_DIR, "watch")
-LAST_FETCH = os.path.join(DATA_DIR, "last_fetch.json")
-HEALTH = os.path.join(DATA_DIR, "health.json")
+RUN = os.path.join(DATA_DIR, "run.json")
 SCORED = os.path.join(DATA_DIR, "scored.json")
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+UA = ("Mozilla/5.0 (Windows 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
 
 ZH_KW = ["人工智能", "大模型", "生成式", "智能体", "文生", "扩散模型",
@@ -104,6 +106,7 @@ def github_token():
             except Exception:
                 _TOKEN = ""
     return _TOKEN
+
 
 def note_error(source, query, exc):
     """查询级失败只影响部分覆盖，不能整源判死，但必须留痕。"""
@@ -378,9 +381,10 @@ FETCHERS = {"rss": fetch_rss, "gcores": fetch_gcores,
             "bili_popular": fetch_bili_popular, "youtube": fetch_youtube}
 
 
-# ---------------------------------------------------------------- 去重库
+# ---------------------------------------------------------------- 去重库 / 资料库
 
 def db_connect():
+    """建表 + 增量补列。老库原地升级，不删表不重建。"""
     os.makedirs(os.path.dirname(DB), exist_ok=True)
     conn = sqlite3.connect(DB)
     conn.execute("""CREATE TABLE IF NOT EXISTS items(
@@ -390,14 +394,23 @@ def db_connect():
         published TEXT, first_seen TEXT, pushed_at TEXT)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tkey ON items(title_key)")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
-    if "kind" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN kind TEXT DEFAULT ''")
-    if "reviewed_at" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN reviewed_at TEXT")
-        # 存量迁移：已经进过日报的，视为已评审
-        conn.execute("UPDATE items SET reviewed_at=pushed_at WHERE pushed_at IS NOT NULL")
-    if "batch" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN batch TEXT")
+    # 资料库列：评语与分档在 render 时写，excerpt 在 fetch 时写
+    for name, decl in (("kind", "TEXT DEFAULT ''"),
+                       ("reviewed_at", "TEXT"),
+                       ("batch", "TEXT"),
+                       ("excerpt", "TEXT DEFAULT ''"),
+                       ("summary", "TEXT DEFAULT ''"),
+                       ("why", "TEXT DEFAULT ''"),
+                       ("title_zh", "TEXT DEFAULT ''"),
+                       ("topic", "TEXT DEFAULT ''"),
+                       ("tier", "TEXT DEFAULT ''"),
+                       ("total", "INTEGER DEFAULT 0")):
+        if name not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN %s %s" % (name, decl))
+            if name == "reviewed_at":
+                # 存量迁移：已经进过日报的，视为已评审
+                conn.execute("UPDATE items SET reviewed_at=pushed_at"
+                             " WHERE pushed_at IS NOT NULL")
     # 每日评分留档：日报 md 会被覆盖，分数只有进表才谈得上趋势
     conn.execute("""CREATE TABLE IF NOT EXISTS scores(
         day TEXT, id TEXT, topic TEXT, source TEXT,
@@ -444,9 +457,6 @@ def is_seen(conn, key, tkey, days=45):
 # ---------------------------------------------------------------- fetch
 
 def cmd_fetch(args):
-    if getattr(args, "watch", False):
-        cmd_watch(args)
-        print()
     PARTIAL_ERRORS.clear()
     sources = json.load(open(CONFIG, encoding="utf-8"))["sources"]
     # 聚合源里如果出现已直连订阅的媒体，说明是重复，直接丢
@@ -460,6 +470,7 @@ def cmd_fetch(args):
     kept = []
     stats = []
     errors = []
+    skipped_seen = 0
 
     for src in sources:
         fetcher = FETCHERS.get(src["type"])
@@ -495,25 +506,27 @@ def cmd_fetch(args):
             key = item_id(it["url"], title)
             tkey = title_key(title)
             if not args.ignore_seen and is_seen(conn, key, tkey):
+                skipped_seen += 1
                 continue
+            url = canon_url(it["url"])
+            published = pub.strftime("%Y-%m-%d") if pub else ""
             kept.append({
                 "id": key,
                 "title": title,
-                "url": canon_url(it["url"]),
+                "url": url,
                 "source": it["source"],
                 "lang": it["lang"],
                 "weight": it["weight"],
-                "published": pub.strftime("%Y-%m-%d") if pub else "",
+                "published": published,
                 "excerpt": it["excerpt"],
-                "kind": "",
             })
             got += 1
             conn.execute(
-                "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,published,first_seen,kind)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (key, tkey, title, canon_url(it["url"]), it["source"], it["lang"],
-                 it["weight"], pub.strftime("%Y-%m-%d") if pub else "",
-                 now.isoformat(timespec="seconds"), ""))
+                "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,"
+                "weight,published,first_seen,excerpt,kind)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,'')",
+                (key, tkey, title, url, it["source"], it["lang"], it["weight"],
+                 published, batch_id, it["excerpt"]))
             # 重新抓到的条目要更新批次，否则日报头部会指向更早那次
             conn.execute("UPDATE items SET batch=? WHERE id=?", (batch_id, key))
         conn.commit()
@@ -528,219 +541,41 @@ def cmd_fetch(args):
             tail += "，跳过已订阅 %d 条" % skipped_sub
         if parts:
             tail += "，%d 条查询失败" % len(parts)
-        print("  %-18s 抓到 %3d 条，新增 %3d 条%s" % (src["name"], len(items), got, tail))
+        print("  %-18s 抓到 %3d 条，候选 %3d 条%s" % (src["name"], len(items), got, tail))
 
-    # 手动入库（inbox）：你随手存下来的链接，下次 fetch 自动带上
-    if os.path.exists(INBOX):
-        n_manual = 0
-        for line in open(INBOX, encoding="utf-8"):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                it = json.loads(line)
-            except Exception:
-                continue
-            title, url = it.get("title", ""), it.get("url", "")
-            if not title or not url:
-                continue
-            key = item_id(url, title)
-            if not args.ignore_seen and is_seen(conn, key, title_key(title)):
-                continue
-            pub = parse_date(it.get("published"))
-            kept.append({
-                "id": key, "title": title, "url": canon_url(url),
-                "source": it.get("source") or "手动", "lang": "zh", "weight": 1,
-                "published": pub.strftime("%Y-%m-%d") if pub else "",
-                "excerpt": it.get("note", ""),
-                "kind": "backlog",
-            })
-            n_manual += 1
-            conn.execute(
-                "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,published,first_seen,kind)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (key, title_key(title), title, canon_url(url),
-                 it.get("source") or "手动", "zh", 1,
-                 pub.strftime("%Y-%m-%d") if pub else "",
-                 now.isoformat(timespec="seconds"), "backlog"))
-        conn.commit()
-        if n_manual:
-            print("  %-18s 手动入库 %d 条" % ("inbox", n_manual))
-            stats.append({"source": "inbox", "fetched": n_manual, "new": n_manual})
-
-    # 源健康：连续 0 条或报错的源，下一期日报会提示
-    health_path = HEALTH
-    health = {}
-    if os.path.exists(health_path):
-        try:
-            health = json.load(open(health_path, encoding="utf-8"))
-        except Exception:
-            health = {}
-    # 源健康看的是「抓到几条」，不是「新增几条」：
-    # 第二次跑同一天时新增必然为 0，但源是健康的，不能算故障。
-    for s in stats:
-        name = s["source"]
-        if name == "inbox":
-            continue
-        h = health.get(name) or {"zero_streak": 0, "last_ok": "", "last_error": ""}
-        if s.get("error"):
-            h["last_error"] = str(s["error"])[:150]
-        elif s.get("query_errors"):
-            h["last_error"] = "部分查询失败：%s" % (s.get("partial") or "")
-        elif not s.get("fetched"):
-            h["zero_streak"] = int(h.get("zero_streak", 0)) + 1
-        else:
-            h["zero_streak"] = 0
-            h["last_ok"] = now.strftime("%Y-%m-%d")
-            h["last_error"] = ""
-        health[name] = h
-    json.dump(health, open(health_path, "w", encoding="utf-8"),
-              ensure_ascii=False, indent=2)
-
-    # 二次去重：同一次运行内按标题归并
-    dedup, seen_t = [], set()
+    # 本次运行内去重：同一条链接、或同一标题被多个源带进来，只留一条
+    dedup, seen_id, seen_t = [], set(), set()
     for it in kept:
-        k = title_key(it["title"])[:40]
-        if k in seen_t:
+        key = title_key(it["title"])[:40]
+        if it["id"] in seen_id or (key and key in seen_t):
             continue
-        seen_t.add(k)
+        seen_id.add(it["id"])
+        if key:
+            seen_t.add(key)
         dedup.append(it)
 
     dedup.sort(key=lambda x: (x["published"], x["weight"]), reverse=True)
-    os.makedirs(os.path.dirname(CANDIDATES), exist_ok=True)
+    os.makedirs(DATA_DIR, exist_ok=True)
     with open(CANDIDATES, "w", encoding="utf-8") as fh:
         for it in dedup:
             fh.write(json.dumps(it, ensure_ascii=False) + "\n")
 
     meta = {"at": now.strftime("%Y-%m-%d %H:%M"), "days": args.days,
             "batch": batch_id,
-            "raw": raw_total, "kept": len(dedup), "sources": stats,
-            "errors": errors}
-    json.dump(meta, open(LAST_FETCH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+            "raw": raw_total, "kept": len(dedup), "skipped_seen": skipped_seen,
+            "sources": stats, "errors": errors}
+    json.dump(meta, open(RUN, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     # 批次统计留档，render 才知道这批条目当初抓了多少
     conn.execute("INSERT OR REPLACE INTO batches(id,at,meta) VALUES(?,?,?)",
                  (batch_id, meta["at"], json.dumps(meta, ensure_ascii=False)))
     conn.commit()
 
     print("\n原始 %d 条 -> 去重后候选 %d 条" % (raw_total, len(dedup)))
+    if skipped_seen:
+        print("已跳过库里评审过的 %d 条" % skipped_seen)
     print("候选文件: %s" % CANDIDATES)
     if len(dedup) > 220:
-        print("提示: 候选偏多，可加大 --days/提高 min_points 再跑")
-
-
-
-# ---------------------------------------------------------------- 仓库更新监控
-
-BADGE_HOSTS = ("shields.io", "badgen.net", "travis-ci", "circleci.com", "codecov.io",
-               "github.com/.*/actions", "badge.fury.io", "img.shields.io")
-
-
-def fetch_readme(repo):
-    for branch in ("main", "master", "HEAD"):
-        for name in ("README.md", "readme.md", "README.MD", "Readme.md"):
-            url = "https://raw.githubusercontent.com/%s/%s/%s" % (repo, branch, name)
-            try:
-                data = http_get(url, timeout=20)
-                if data and len(data) > 200:
-                    return data.decode("utf-8", "replace")
-            except Exception:
-                continue
-    return ""
-
-
-def extract_links(md):
-    """抽出 README 里的所有外链。awesome 列表的新条目就是新链接。
-
-    存进基线的 URL 去掉协议并做 canon_url 归一，否则仓库把 http 改成 https、
-    或给链接补个尾斜杠，就会被误判成「新增」。
-    """
-    urls = set()
-    for line in md.splitlines():
-        for m in re.finditer(r"https?://[^\s\)\]\"'<>]+", line):
-            u = m.group(0).rstrip(".,;:)")
-            if any(re.search(b, u) for b in BADGE_HOSTS):
-                continue
-            urls.add(re.sub(r"^https?://", "", canon_url(u)))
-    return urls
-
-
-def cmd_watch(args):
-    conf = json.load(open(CONFIG, encoding="utf-8"))
-    targets = conf.get("watch", [])
-    if not targets:
-        print("config/sources.json 里没有 watch 列表")
-        return
-    os.makedirs(WATCH_DIR, exist_ok=True)
-    os.makedirs(os.path.dirname(INBOX), exist_ok=True)
-    today = datetime.now().strftime("%Y-%m-%d")
-    added = 0
-
-    for item in targets:
-        repo = item["repo"] if isinstance(item, dict) else item
-        slug = repo.replace("/", "__")
-        store = os.path.join(WATCH_DIR, slug + ".json")
-        md = fetch_readme(repo)
-        if not md:
-            print("  [失败] %-44s 拿不到 README" % repo)
-            continue
-        urls = extract_links(md)
-        old = set(json.load(open(store, encoding="utf-8"))) if os.path.exists(store) else set()
-        new = sorted(urls - old)
-        gone = len(old - urls)
-        json.dump(sorted(urls), open(store, "w", encoding="utf-8"), ensure_ascii=False)
-
-        if not old:
-            print("  %-44s 建立基线 %d 个链接" % (repo, len(urls)))
-            continue
-        if not new:
-            print("  %-44s 无更新（链接 %d，减少 %d）" % (repo, len(urls), gone))
-            continue
-
-        note = "本周新增 %d 条：" % len(new) + "；".join(u.split("//")[-1][:60] for u in new[:6])
-        with open(INBOX, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "title": "%s 更新：新增 %d 条" % (repo, len(new)),
-                "url": "https://github.com/" + repo,
-                "source": "GitHub 更新",
-                "published": today,
-                "note": note,
-            }, ensure_ascii=False) + "\n")
-        added += 1
-        print("  %-44s 新增 %d 条，减少 %d 条" % (repo, len(new), gone))
-
-    print("\n%d 个仓库有更新，已写入 inbox，下次 fetch 会带上" % added)
-
-
-def guess_title(url):
-    try:
-        html = http_get(url, timeout=15).decode("utf-8", "replace")
-    except Exception:
-        return ""
-    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S)
-    if not m:
-        return ""
-    title = strip_html(m.group(1), 160)
-    title = re.sub(r"(?:[ _\-|]*(?:哔哩哔哩|bilibili|小红书|知乎))+$", "",
-                   title, flags=re.I)
-    return title.strip()
-
-
-def cmd_add(args):
-    entry = {
-        "title": args.title or guess_title(args.url),
-        "url": args.url,
-        "source": args.source or "手动",
-        "published": args.published or datetime.now().strftime("%Y-%m-%d"),
-        "note": args.note or "",
-    }
-    if not entry["title"]:
-        print("拿不到标题，加 --title \"标题\" 再试一次")
-        return
-    os.makedirs(os.path.dirname(INBOX), exist_ok=True)
-    with open(INBOX, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    print("已入库: %s" % entry["title"])
-    print("下次 fetch 会把它并进候选")
+        print("提示: 候选偏多，可减小 --days 再跑")
 
 
 # ---------------------------------------------------------------- render
@@ -754,14 +589,33 @@ def total_score(entry, weight):
     return 2 * num(entry.get("a")) + num(entry.get("n")) + num(weight)
 
 
+def load_candidates():
+    """本次抓取的候选：render 靠它补齐标题、链接、来源、权重、日期。"""
+    rows = {}
+    if not os.path.exists(CANDIDATES):
+        return rows
+    for line in open(CANDIDATES, encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            it = json.loads(line)
+        except Exception:
+            continue
+        if it.get("id"):
+            rows[it["id"]] = it
+    return rows
+
+
 def build_report(args):
     """把 scored.json + 库 + 批次对账成一份渲染模型，md 与 html 共用。"""
     data = json.load(open(args.scored, encoding="utf-8"))
     entries = data.get("items", data) if isinstance(data, dict) else data
 
     conn = db_connect()
-    rows = {r[0]: r for r in conn.execute(
+    db_rows = {r[0]: r for r in conn.execute(
         "SELECT id,title,url,source,lang,weight,published,kind FROM items")}
+    rows = load_candidates()
     # 权重以当前配置为准，改了 config 不用重抓
     cfg_weight = {}
     try:
@@ -773,17 +627,27 @@ def build_report(args):
     items = []
     reviewed = {}  # 所有被打过分（含被丢弃）的条目，render 后统一标记
     for e in entries:
-        row = rows.get(e.get("id"))
+        # 元数据三级回落：库 → 本次候选 → scored.json 自带字段。
+        # 库优先是因为补跑时 candidates.jsonl 可能已被新一次 fetch 覆盖。
+        row = db_rows.get(e.get("id"))
         if row:
-            _, title, url, source, lang, weight, published, kind = row
+            _, title, url, source, _lang, weight, published, kind = row
             weight = cfg_weight.get(source, weight)
         else:
-            title, url = e.get("title", ""), e.get("url", "")
-            source, lang, weight, published = (e.get("source", "手动"),
-                                               e.get("lang", "zh"),
-                                               e.get("weight", 1),
-                                               e.get("published", ""))
-            kind = e.get("kind", "")
+            cand = rows.get(e.get("id"))
+            if cand:
+                title, url = cand.get("title", ""), cand.get("url", "")
+                source = cand.get("source", "")
+                weight = cfg_weight.get(source, cand.get("weight", 1))
+                published = cand.get("published", "")
+                kind = cand.get("kind", "")
+            else:
+                # 手写进 scored.json 的条目（浏览器渠道）自带全部字段
+                title, url = e.get("title", ""), e.get("url", "")
+                source = e.get("source", "手动")
+                weight = e.get("weight", 1)
+                published = e.get("published", "")
+                kind = e.get("kind", "")
         if not title:
             continue
         d = parse_date(published)
@@ -791,7 +655,10 @@ def build_report(args):
         weight = num(weight)
         sid = e.get("id") or item_id(url, title)
         reviewed[sid] = {"title": title, "url": url, "source": source,
-                         "weight": weight, "published": published}
+                         "weight": weight, "published": published,
+                         "summary": e.get("summary", ""), "why": e.get("why", ""),
+                         "title_zh": (e.get("title_zh") or "").strip(),
+                         "topic": e.get("topic", "tech")}
         if num(e.get("r")) <= 0:
             continue  # 只蹭 AI 词，不进结果
         total = total_score(e, weight)
@@ -802,7 +669,7 @@ def build_report(args):
                       "title_raw": title, "url": url, "source": source,
                       "published": published, "topic": e.get("topic", "tech"),
                       "summary": e.get("summary", ""), "why": e.get("why", ""),
-                      "total": total, "id": e.get("id"),
+                      "total": total, "id": sid,
                       "r": num(e.get("r")), "a": num(e.get("a")),
                       "n": num(e.get("n")), "weight": weight,
                       "kind": kind or e.get("kind", "")})
@@ -826,10 +693,13 @@ def build_report(args):
             x["tier"] = tier
 
     meta = {}
-    if os.path.exists(LAST_FETCH):
-        meta = json.load(open(LAST_FETCH, encoding="utf-8"))
+    if os.path.exists(RUN):
+        try:
+            meta = json.load(open(RUN, encoding="utf-8"))
+        except Exception:
+            meta = {}
     # 头部统计对账到这批条目所属的抓取批次：先抓下一批、再回头出上一批的报告时，
-    # 直接用 last_fetch 会把数字写成新一批的。
+    # 直接用 run.json 会把数字写成新一批的。
     bid = dominant_batch(conn, reviewed.keys())
     if bid:
         row = conn.execute("SELECT meta FROM batches WHERE id=?", (bid,)).fetchone()
@@ -844,15 +714,9 @@ def build_report(args):
     if isinstance(overview, str):
         overview = [overview]
 
-    hp = HEALTH
-    health = []
-    if os.path.exists(hp):
-        try:
-            raw_health = json.load(open(hp, encoding="utf-8"))
-        except Exception:
-            raw_health = {}
-        health = [(k, v) for k, v in raw_health.items()
-                  if v.get("last_error") or int(v.get("zero_streak", 0)) >= 2]
+    # 源健康只看本次：抓取失败或部分查询失败的源
+    health = [(e.get("source", "未知"), {"last_error": str(e.get("error", ""))[:150]})
+              for e in meta.get("errors", [])]
 
     return {"day": day, "meta": meta, "overview": overview, "must": must, "mid": mid,
             "brief": brief, "backlog": backlog, "items": items, "reviewed": reviewed,
@@ -863,12 +727,11 @@ def write_markdown(model, path):
     day, meta = model["day"], model["meta"]
     lines = ["# AI 游戏雷达 · %s（近 %s 天）" % (day, meta.get("days", "?")), ""]
     if meta:
-        parts = ["采集 %d 个源" % len([s for s in meta.get("sources", [])
-                                     if s.get("source") != "inbox"])]
+        parts = ["采集 %d 个源" % len(meta.get("sources", []))]
         if meta.get("raw"):
             parts.append("本次抓到 %d 条" % meta["raw"])
         if meta.get("kept"):
-            parts.append("新增候选 %d 条" % meta["kept"])
+            parts.append("候选 %d 条" % meta["kept"])
         parts.append("入选 %d 条" % len(model["items"]))
         if meta.get("at"):
             parts.append("抓取于 %s" % meta["at"])
@@ -921,7 +784,7 @@ def write_markdown(model, path):
         lines.append("")
 
     if model["backlog"]:
-        lines.append("## 补课（手动入库，不限时间窗）")
+        lines.append("## 补课（手动补充，不限时间窗）")
         lines.append("")
         for x in model["backlog"]:
             lines += entry_md(x)
@@ -930,11 +793,7 @@ def write_markdown(model, path):
         lines.append("## 源健康")
         lines.append("")
         for k, v in model["health"]:
-            if v.get("last_error"):
-                lines.append("- **%s** 抓取失败：%s" % (k, v["last_error"]))
-            else:
-                lines.append("- **%s** 连续 %d 次抓到 0 条，可能改版或停更（上次有内容：%s）"
-                             % (k, int(v.get("zero_streak", 0)), v.get("last_ok") or "未知"))
+            lines.append("- **%s** 抓取失败：%s" % (k, v["last_error"]))
         lines.append("")
 
     with open(path, "w", encoding="utf-8") as fh:
@@ -1100,11 +959,10 @@ def render_html(model, path):
     nav_html.append('    </ul>')
 
     # ---- hero：本周判断 + 抓取漏斗 ----
-    src_n = len([s for s in meta.get("sources", []) if s.get("source") != "inbox"])
     hero = ['    <section class="hero" id="s-overview">',
             '      <p class="kicker">AI GAME RADAR · 近 %s 天</p>' % esc(meta.get("days", "?")),
             '      <h1>AI 游戏雷达 · %s</h1>' % esc(model["day"])]
-    sub = ["采集 %d 个源" % src_n]
+    sub = ["采集 %d 个源" % len(meta.get("sources", []))]
     if meta.get("at"):
         sub.append("抓取于 %s" % meta["at"])
     hero.append('      <p class="sub">%s</p>' % esc(" · ".join(sub)))
@@ -1148,25 +1006,19 @@ def render_html(model, path):
                              ['        </ul>'])
 
     if model["backlog"]:
-        body += section_html("s-backlog", "补课（手动入库，不限时间窗）",
+        body += section_html("s-backlog", "补课（手动补充，不限时间窗）",
                              len(model["backlog"]),
                              [line for x in model["backlog"] for line in row_html(x)])
 
     if model["health"]:
         inner = ['        <div class="warn"><ul>']
         for k, v in model["health"]:
-            if v.get("last_error"):
-                inner.append('          <li><b>%s</b> 抓取失败：%s</li>'
-                             % (esc(k), esc(v["last_error"])))
-            else:
-                inner.append('          <li><b>%s</b> 连续 %d 次抓到 0 条，可能改版或停更'
-                             '（上次有内容：%s）</li>'
-                             % (esc(k), int(v.get("zero_streak", 0)),
-                                esc(v.get("last_ok") or "未知")))
+            inner.append('          <li><b>%s</b> 抓取失败：%s</li>'
+                         % (esc(k), esc(v["last_error"])))
         inner += ['        </ul></div>']
         body += section_html("s-health", "源健康", None, inner)
 
-    footer = ("总分 = 2×可操作 + 新颖 + 来源权重，满分 11 · 抓取批次 %s"
+    footer = ("总分 = 2×可操作 + 新颖 + 来源权重，满分 11 · 抓取于 %s"
               % esc(meta.get("at") or "未知"))
 
     out = (tpl.replace("{{TITLE}}", esc(title))
@@ -1192,16 +1044,19 @@ def cmd_render(args):
     items, backlog = model["items"], model["backlog"]
     now = datetime.now().isoformat(timespec="seconds")
     for sid, rv in reviewed.items():
-        # 直接追加进 scored.json 的条目（B站/小红书）在 items 里没有行，先补一行
+        # 手写进 scored.json 的条目（浏览器渠道）在 items 里没有行，先补一行
         conn.execute(
             "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,"
             "published,first_seen,kind,reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,'',?)",
             (sid, title_key(rv["title"]), rv["title"], rv["url"], rv["source"],
              "zh", rv["weight"], rv["published"], now, now))
-        conn.execute("UPDATE items SET reviewed_at=? WHERE id=?", (now, sid))
+        conn.execute(
+            "UPDATE items SET reviewed_at=?,summary=?,why=?,title_zh=?,topic=?"
+            " WHERE id=?",
+            (now, rv["summary"], rv["why"], rv["title_zh"], rv["topic"], sid))
     for x in items + backlog:
-        sid = x["id"] or item_id(x["url"], x["title_raw"])
-        conn.execute("UPDATE items SET pushed_at=? WHERE id=?", (now, sid))
+        conn.execute("UPDATE items SET pushed_at=?,tier=?,total=? WHERE id=?",
+                     (now, x["tier"], x["total"], x["id"]))
     # 每日评分留档：md 会被下次覆盖，趋势只能靠这张表。
     # 同日重跑要先清掉旧行，否则从 scored.json 里删掉的条目会一直留在趋势里。
     day = model["day"]
@@ -1210,8 +1065,8 @@ def cmd_render(args):
         "INSERT OR REPLACE INTO scores"
         "(day,id,topic,source,r,a,n,weight,total,tier,title)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        [(day, x["id"] or item_id(x["url"], x["title_raw"]), x["topic"], x["source"],
-          x["r"], x["a"], x["n"], x["weight"], x["total"], x["tier"], x["title"])
+        [(day, x["id"], x["topic"], x["source"], x["r"], x["a"], x["n"],
+          x["weight"], x["total"], x["tier"], x["title"])
          for x in items + backlog])
     conn.commit()
 
@@ -1220,6 +1075,62 @@ def cmd_render(args):
         print("HTML 版: %s" % html_path)
     print("必看 %d / 分类 %d / 速览 %d"
           % (len(model["must"]), len(model["mid"]), len(model["brief"])))
+
+
+# ---------------------------------------------------------------- 资料库查询
+
+def cmd_search(args):
+    """查库：标题 / 中文标题 / 摘要 / 推荐理由 / 原文摘录里找关键词。
+
+    tier / total / topic 优先取 items 上的当前值，没有就回落到 scores 里最近一期的
+    留档——老库升级前入库的条目 items 上这几列是空的。
+    """
+    conn = db_connect()
+    where = []
+    params = []
+    if args.query:
+        like = "%" + args.query + "%"
+        where.append("(i.title LIKE ? OR i.title_zh LIKE ? OR i.summary LIKE ?"
+                     " OR i.why LIKE ? OR i.excerpt LIKE ?)")
+        params += [like] * 5
+    if not args.all:
+        where.append("i.reviewed_at IS NOT NULL")
+    tier = "COALESCE(NULLIF(i.tier,''), s.tier)"
+    topic = "COALESCE(NULLIF(i.topic,''), s.topic)"
+    total = "COALESCE(NULLIF(i.total,0), s.total)"
+    if args.source:
+        where.append("i.source = ?")
+        params.append(args.source)
+    if args.topic:
+        where.append("%s = ?" % topic)
+        params.append(args.topic)
+    if args.tier:
+        where.append("%s = ?" % tier)
+        params.append(args.tier)
+    if args.since:
+        where.append("i.published >= ?")
+        params.append(args.since)
+    sql = ("SELECT i.published, %s, i.source, i.title, i.title_zh, i.summary,"
+           " i.url, %s FROM items i"
+           " LEFT JOIN scores s ON s.id=i.id"
+           " AND s.day=(SELECT MAX(day) FROM scores WHERE id=i.id)"
+           % (tier, total)
+           + (" WHERE " + " AND ".join(where) if where else "")
+           + " ORDER BY i.published DESC, %s DESC LIMIT ?" % total)
+    params.append(args.limit)
+    rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        print("没有匹配的条目")
+        return
+    for published, tier_v, source, title, title_zh, summary, url, total_v in rows:
+        head = (title_zh or title or "").strip()
+        print("%s · %s · %s · ★%s" % (published or "无日期", tier_v or "-",
+                                     source or "-", total_v or 0))
+        print("  %s" % head)
+        if summary:
+            print("  %s" % summary)
+        print("  %s" % url)
+    print("\n共 %d 条" % len(rows))
 
 
 # ---------------------------------------------------------------- trend
@@ -1241,7 +1152,7 @@ def cmd_trend(args):
              "tech", "practice", "biz", "avg"))
     for r in reversed(rows):
         day, must, mid, brief, back, total, tech, practice, biz, avg = r
-        print("%-11s %4d %4d %5d %5d %5d %5d %8d %4d %5s"
+        print("%-11s %4d %4d %5d %5d %5d %5d %8d %4s %5s"
               % (day, must or 0, mid or 0, brief or 0, back or 0, total or 0,
                  tech or 0, practice or 0, biz or 0,
                  avg if avg is not None else "-"))
@@ -1251,34 +1162,24 @@ def cmd_trend(args):
 
 def cmd_paths(args):
     print("代码  %s" % ROOT)
-    print("状态  %s" % HOME)
+    print("产物  %s" % HOME)
     print("  数据  %s" % DATA_DIR)
-    print("  产物  %s" % OUT_DIR)
+    print("  库    %s" % DB)
+    print("  日报  %s" % OUT_DIR)
 
 
 def main():
     ap = argparse.ArgumentParser(description="AI 游戏雷达")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("paths", help="打印代码与状态目录")
+    p = sub.add_parser("paths", help="打印代码与产物目录")
     p.set_defaults(func=cmd_paths)
 
     f = sub.add_parser("fetch", help="抓取并生成候选列表")
     f.add_argument("--days", type=int, default=7)
-    f.add_argument("--ignore-seen", action="store_true", help="忽略历史去重")
-    f.add_argument("--watch", action="store_true", help="先跑一遍仓库更新检查")
+    f.add_argument("--ignore-seen", action="store_true",
+                   help="忽略库里已评审的记录，全量重抓（口径变了要回溯重评时用）")
     f.set_defaults(func=cmd_fetch)
-
-    w = sub.add_parser("watch", help="检查 watch 列表里的仓库有没有更新")
-    w.set_defaults(func=cmd_watch)
-
-    a = sub.add_parser("add", help="手动把一个链接存入下期候选")
-    a.add_argument("url")
-    a.add_argument("--title", default="")
-    a.add_argument("--source", default="")
-    a.add_argument("--published", default="")
-    a.add_argument("--note", default="", help="一句话备注，会作为摘要")
-    a.set_defaults(func=cmd_add)
 
     r = sub.add_parser("render", help="根据评分生成日报")
     r.add_argument("--scored", default=SCORED)
@@ -1288,6 +1189,16 @@ def main():
     r.add_argument("--mid", type=int, default=5, help="进分类列表门槛")
     r.add_argument("--no-html", action="store_true", help="只出 Markdown，不合成 HTML")
     r.set_defaults(func=cmd_render)
+
+    s = sub.add_parser("search", help="查资料库")
+    s.add_argument("query", nargs="?", default="", help="关键词，留空则按条件列出")
+    s.add_argument("--source", default="")
+    s.add_argument("--topic", default="")
+    s.add_argument("--tier", default="")
+    s.add_argument("--since", default="", help="只看这个日期之后的（YYYY-MM-DD）")
+    s.add_argument("--limit", type=int, default=30)
+    s.add_argument("--all", action="store_true", help="连未评审的条目一起查")
+    s.set_defaults(func=cmd_search)
 
     t = sub.add_parser("trend", help="看历史评分趋势")
     t.add_argument("--last", type=int, default=12, help="最近几期")
