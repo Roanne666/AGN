@@ -17,8 +17,12 @@ import time
 from contextlib import redirect_stdout
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REAL_ROOT = ROOT
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import radar  # noqa: E402
+
+# 覆盖之前先留住默认值，用来断言默认路径的推导
+DEF_HOME, DEF_DATA, DEF_OUT = radar.HOME, radar.DATA_DIR, radar.OUT_DIR
 
 FAIL = []
 
@@ -34,13 +38,17 @@ def args(**kw):
 
 
 tmp = tempfile.mkdtemp(prefix="agn-smoke-")
-radar.ROOT = tmp                      # 让 health.json 也落进临时目录
-os.makedirs(os.path.join(tmp, "data"), exist_ok=True)
+radar.ROOT = tmp
+radar.HOME = tmp
+radar.DATA_DIR = os.path.join(tmp, "data")
+os.makedirs(radar.DATA_DIR, exist_ok=True)
 radar.DB = os.path.join(tmp, "radar.db")
 radar.OUT_DIR = tmp
 radar.CANDIDATES = os.path.join(tmp, "candidates.jsonl")
 radar.INBOX = os.path.join(tmp, "inbox.jsonl")
 radar.LAST_FETCH = os.path.join(tmp, "last_fetch.json")
+radar.HEALTH = os.path.join(tmp, "health.json")
+radar.SCORED = os.path.join(tmp, "scored.json")
 radar.CONFIG = os.path.join(tmp, "sources.json")
 json.dump({"sources": [
     {"name": "GitHub", "type": "rss", "url": "", "lang": "en", "weight": 2},
@@ -357,6 +365,27 @@ try:
         radar.cmd_render(args(scored=sp3, out=md4, date="2026-12-04", must=7, mid=5,
                               no_html=True))
     check("--no-html 不产出 html", not os.path.exists(os.path.splitext(md4)[0] + ".html"))
+
+    print("[13] 代码与状态目录分离")
+    orig_home = os.environ.get("AGN_HOME")
+    os.environ["AGN_HOME"] = os.path.join(tmp, "custom-home")
+    check("AGN_HOME 可覆盖状态目录",
+          radar.default_home() == os.path.join(tmp, "custom-home"),
+          radar.default_home())
+    del os.environ["AGN_HOME"]
+    home = radar.default_home()
+    check("默认落在用户目录而非 skill 目录",
+          os.path.abspath(home) != os.path.abspath(radar.ROOT)
+          and home.endswith("ai-game-radar"), home)
+    check("数据和产物在状态目录下",
+          DEF_DATA == os.path.join(DEF_HOME, "data")
+          and DEF_OUT == os.path.join(DEF_HOME, "out"),
+          (DEF_HOME, DEF_DATA, DEF_OUT))
+    check("skill 目录里没有运行时文件",
+          not os.path.exists(os.path.join(REAL_ROOT, "data"))
+          and not os.path.exists(os.path.join(REAL_ROOT, "out")))
+    if orig_home is not None:
+        os.environ["AGN_HOME"] = orig_home
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

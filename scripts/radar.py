@@ -2,10 +2,14 @@
 # -*- coding: utf-8 -*-
 """AI 游戏雷达：采集 AI x 游戏开发资讯，产出候选列表与日报。零第三方依赖。
 
+代码在 skill 目录，状态与产物在用户目录（默认 %LOCALAPPDATA%\\ai-game-radar，
+可用 AGN_HOME 覆盖）。
+
 用法:
     python scripts/radar.py fetch --days 7
-    python scripts/radar.py render --scored data/scored.json
+    python scripts/radar.py render
     python scripts/radar.py trend --last 12
+    python scripts/radar.py paths          # 看状态目录在哪
 """
 
 import argparse
@@ -25,15 +29,34 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 
+def default_home():
+    """状态与产物的落点：跟其他桌面软件一样放用户目录，不塞进代码仓库。
+
+    AGN_HOME 可覆盖；Windows 用 %LOCALAPPDATA%，其余平台用 ~/.local/share。
+    """
+    env = os.environ.get("AGN_HOME")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME")
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "ai-game-radar")
+
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOME = default_home()
 CONFIG = os.path.join(ROOT, "config", "sources.json")
-DB = os.path.join(ROOT, "data", "radar.db")
-CANDIDATES = os.path.join(ROOT, "data", "candidates.jsonl")
-INBOX = os.path.join(ROOT, "data", "inbox.jsonl")
-WATCH_DIR = os.path.join(ROOT, "data", "watch")
-LAST_FETCH = os.path.join(ROOT, "data", "last_fetch.json")
-OUT_DIR = os.path.join(ROOT, "out")
 TEMPLATE = os.path.join(ROOT, "templates", "report.html")
+
+DATA_DIR = os.path.join(HOME, "data")
+OUT_DIR = os.path.join(HOME, "out")
+DB = os.path.join(DATA_DIR, "radar.db")
+CANDIDATES = os.path.join(DATA_DIR, "candidates.jsonl")
+INBOX = os.path.join(DATA_DIR, "inbox.jsonl")
+WATCH_DIR = os.path.join(DATA_DIR, "watch")
+LAST_FETCH = os.path.join(DATA_DIR, "last_fetch.json")
+HEALTH = os.path.join(DATA_DIR, "health.json")
+SCORED = os.path.join(DATA_DIR, "scored.json")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
@@ -546,7 +569,7 @@ def cmd_fetch(args):
             stats.append({"source": "inbox", "fetched": n_manual, "new": n_manual})
 
     # 源健康：连续 0 条或报错的源，下一期日报会提示
-    health_path = os.path.join(ROOT, "data", "health.json")
+    health_path = HEALTH
     health = {}
     if os.path.exists(health_path):
         try:
@@ -821,7 +844,7 @@ def build_report(args):
     if isinstance(overview, str):
         overview = [overview]
 
-    hp = os.path.join(ROOT, "data", "health.json")
+    hp = HEALTH
     health = []
     if os.path.exists(hp):
         try:
@@ -1226,9 +1249,19 @@ def cmd_trend(args):
 
 # ---------------------------------------------------------------- main
 
+def cmd_paths(args):
+    print("代码  %s" % ROOT)
+    print("状态  %s" % HOME)
+    print("  数据  %s" % DATA_DIR)
+    print("  产物  %s" % OUT_DIR)
+
+
 def main():
     ap = argparse.ArgumentParser(description="AI 游戏雷达")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("paths", help="打印代码与状态目录")
+    p.set_defaults(func=cmd_paths)
 
     f = sub.add_parser("fetch", help="抓取并生成候选列表")
     f.add_argument("--days", type=int, default=7)
@@ -1248,7 +1281,7 @@ def main():
     a.set_defaults(func=cmd_add)
 
     r = sub.add_parser("render", help="根据评分生成日报")
-    r.add_argument("--scored", default=os.path.join(ROOT, "data", "scored.json"))
+    r.add_argument("--scored", default=SCORED)
     r.add_argument("--out", default=None)
     r.add_argument("--date", default=None)
     r.add_argument("--must", type=int, default=7, help="必看门槛（满分 11）")

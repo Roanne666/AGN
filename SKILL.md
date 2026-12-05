@@ -1,7 +1,7 @@
 ---
 name: ai-game-radar
 description: 采集国内外 AI × 游戏开发资讯，按相关性/可操作性/新颖度打分，产出中文技术雷达日报。当用户说「跑一下 AI 游戏雷达」「这周 AI 游戏有什么新东西」「AI 游戏情报」「游戏 AI 周报」，或想跟踪 AI 做游戏领域的新工具、开源项目、商业案例时使用。
-version: 1.4.0
+version: 1.5.0
 ---
 
 # AI 游戏雷达
@@ -20,6 +20,30 @@ python scripts/radar.py fetch --days 7
 ```
 
 Windows 上用 `python`；如果 `python` 不可用改用 `py -3`。
+
+## 目录：代码和产物分开
+
+skill 目录里只有代码，**不写任何运行时数据**。数据库、候选、评分、日报都在用户目录，跟其他桌面软件一样：
+
+| | 位置 |
+|---|---|
+| 代码 | skill 目录（`scripts/`、`templates/`、`tests/`、`config/`、`SKILL.md`） |
+| 状态与产物 | `%LOCALAPPDATA%\ai-game-radar`（Windows 即 `C:\Users\<用户名>\AppData\Local\ai-game-radar`） |
+
+状态目录里：
+
+```
+data\   radar.db  candidates.jsonl  scored.json  last_fetch.json  health.json  inbox.jsonl  watch\
+out\    YYYY-MM-DD.md / .html
+```
+
+下一句里的 **`data/...`、`out/...` 都指状态目录下的路径**，不是 skill 目录。用 `AGN_HOME` 环境变量可以把整个状态目录挪走。不确定在哪就跑：
+
+```bash
+python scripts/radar.py paths
+```
+
+它会打印代码目录、状态目录、数据目录、产物目录的绝对路径。读文件和写评分时用这里的绝对路径。
 
 ## 数据从哪来
 
@@ -160,7 +184,7 @@ GitHub 源尤其容易混进来，因为 AI + 游戏的仓库本来就多。读 
 ### 第 4 步：渲染
 
 ```bash
-python scripts/radar.py render --scored data/scored.json
+python scripts/radar.py render
 ```
 
 输出 `out/YYYY-MM-DD.md` 和同名的 `.html`（单文件自包含：内联 CSS + 内联 JS、无外链资源，可离线打开或直接发给别人），并把这一期的条目记为已推送（写 `pushed_at`），同时把每条的分数存进 `scores` 表。
@@ -348,7 +372,7 @@ Reddit 的 curl 直连是 403，但 `old.reddit.com` 走浏览器可以读，见
 - `use_outlet: true` 必须和 `split_title` 一起用，且只给聚合源开
 - 综合类站点必须设 `need_game: true`，否则「AI 引擎」「AI 上线」这类词会把无关新闻带进来。中文查询尤其别单写「AI 引擎」——火山引擎、光引擎、搜索引擎都会进来，实测 42 条里大半是无关的
 
-**清库重来**：`rm data/radar.db`，下次 fetch 会重新收集。`scores` 表也在这个库里，删掉等于清空趋势。
+**清库重来**：删掉状态目录下的 `data/radar.db`，下次 fetch 会重新收集。`scores` 表也在这个库里，删掉等于清空趋势。
 
 **重看已处理的内容**：`reviewed_at` 有值的才算处理过。想连评审过的也重看一遍，加 `--ignore-seen`。
 
