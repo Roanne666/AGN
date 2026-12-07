@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -59,6 +60,14 @@ DB = os.path.join(DATA_DIR, "radar.db")
 CANDIDATES = os.path.join(DATA_DIR, "candidates.jsonl")
 RUN = os.path.join(DATA_DIR, "run.json")
 SCORED = os.path.join(DATA_DIR, "scored.json")
+
+# 独立游戏板块：口径和主板块完全不同（收作品，不收方法），所以独立的配置、
+# 独立的候选文件和独立的评分文件，只有 render 时才并进同一份报告。
+GAME_CONFIG = os.path.join(ROOT, "config", "game_sources.json")
+GAME_CANDIDATES = os.path.join(DATA_DIR, "game_candidates.jsonl")
+GAME_RUN = os.path.join(DATA_DIR, "games_run.json")
+GAME_SCORED = os.path.join(DATA_DIR, "games_scored.json")
+GAMES_TOP = 5
 
 UA = ("Mozilla/5.0 (Windows 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
@@ -180,8 +189,35 @@ def title_key(title):
     return re.sub(r"[\W_]+", "", (title or "")).lower()
 
 
+def norm_event(key):
+    """事件指纹归一：小写 + 非词字符折成连字符 + 去首尾连字符。
+
+    同一件事换家媒体、换语言写出来的 key 容易差在大小写和分隔符上（`Unity-Spark`
+    / `unity spark` / `unity_spark`），统一成一个形态才能可靠比对。中文算词字符，
+    不会被删掉。
+    """
+    return re.sub(r"[\W_]+", "-", (key or "").strip().lower()).strip("-")
+
+
 def item_id(url, title):
     return hashlib.sha1((canon_url(url) or title).encode("utf-8")).hexdigest()[:12]
+
+
+def norm_name(text):
+    """游戏名归一：小写 + 去掉标点空白。中文算词字符，不会被删。"""
+    return re.sub(r"[\W_]+", "", (text or "")).lower()
+
+
+def game_id(title, developer, url):
+    """独立游戏板块的去重 key：游戏名 + 开发者，不看 URL。
+
+    同一款游戏会同时出现在 itch、媒体评测、开发者自述里，按 URL 去重会让它
+    反复出现。只用游戏名又会误伤同名作品（独立游戏里同名很常见），所以加上
+    开发者。拿不到开发者（媒体文章、浏览器渠道手写条目）时只用游戏名。
+    """
+    name = norm_name(title)
+    base = name + "|" + norm_name(developer) if name else (canon_url(url) or title)
+    return hashlib.sha1(base.encode("utf-8")).hexdigest()[:12]
 
 
 def hit_keywords(text, lang):
@@ -377,9 +413,67 @@ def fetch_youtube(src, days):
     return fetch_rss({**src, "url": "https://www.youtube.com/feeds/videos.xml?channel_id=" + cid}, days)
 
 
+def child_node(node, names):
+    for child in node:
+        if local_name(child.tag) in names:
+            return child
+    return None
+
+
+ITCH_PLATFORMS = ("windows", "osx", "linux", "android")
+
+
+def fetch_itch(src, days):
+    """itch.io 游戏 feed。
+
+    时间窗用 updateDate 而不是 pubDate：pubDate 是游戏**创建**时间，
+    new-and-popular 里大量条目是早就建好、最近才更新的老作品，用 pubDate
+    会把它们全滤掉（实测同一条 createDate 2024-11、updateDate 2026-12）。
+    """
+    data = http_get(src["url"])
+    root = ET.fromstring(data)
+    out = []
+    for node in [n for n in root.iter() if local_name(n.tag) == "item"]:
+        url = (child_text(node, ("link",)) or child_text(node, ("guid",))).strip()
+        # child_text 按文档顺序返回第一个命中项，而 title 排在 plainTitle 前面，
+        # 所以必须逐个点名取值，不能把两个名字放进同一个集合。
+        # title 里塞了 [Free] [Windows] 之类的标签，plainTitle 才是干净的游戏名。
+        title = strip_html(child_text(node, ("plainTitle",))
+                           or child_text(node, ("title",)), 200)
+        if not url or not title:
+            continue
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        developer = host[:-len(".itch.io")] if host.endswith(".itch.io") else ""
+        plats = child_node(node, ("platforms",))
+        platforms = []
+        if plats is not None:
+            for c in plats:
+                name = local_name(c.tag)
+                if name in ITCH_PLATFORMS and (c.text or "").strip().lower() == "yes":
+                    platforms.append(name)
+        out.append({
+            "title": title,
+            "url": url,
+            # 同理：pubDate 排在 updateDate 前面，放一个集合里会取到创建时间
+            "published": (child_text(node, ("updateDate",))
+                          or child_text(node, ("pubDate",))
+                          or child_text(node, ("createDate",))),
+            "excerpt": strip_html(child_text(node, ("description", "summary")), 400),
+            "developer": developer,
+            "price": strip_html(child_text(node, ("price",)), 20),
+            "platforms": ",".join(sorted(platforms)),
+            "source": src["name"], "lang": src["lang"], "weight": src["weight"],
+        })
+    return out
+
+
 FETCHERS = {"rss": fetch_rss, "gcores": fetch_gcores,
             "hn": fetch_hn, "github": fetch_github,
             "bili_popular": fetch_bili_popular, "youtube": fetch_youtube}
+
+# 独立游戏板块只用这两种：itch 游戏 feed 和普通 RSS（媒体文章）。
+# 不套 AI 关键词过滤，也不套游戏词过滤——收不收靠 references/独立游戏.md 判。
+GAME_FETCHERS = {"itch": fetch_itch, "rss": fetch_rss}
 
 
 # ---------------------------------------------------------------- 去重库 / 资料库
@@ -406,7 +500,12 @@ def db_connect():
                        ("title_zh", "TEXT DEFAULT ''"),
                        ("topic", "TEXT DEFAULT ''"),
                        ("tier", "TEXT DEFAULT ''"),
-                       ("total", "INTEGER DEFAULT 0")):
+                       ("total", "INTEGER DEFAULT 0"),
+                       # 事件指纹：同一件事换家媒体报道时 id 不同，只有它能跨期合并。
+                       # first_reviewed_at 只写一次、永不覆盖——reviewed_at 每次
+                       # render 都会被刷新，同链接重复发过两期就查不出痕迹了。
+                       ("event_key", "TEXT DEFAULT ''"),
+                       ("first_reviewed_at", "TEXT")):
         if name not in cols:
             conn.execute("ALTER TABLE items ADD COLUMN %s %s" % (name, decl))
             if name == "reviewed_at":
@@ -421,6 +520,26 @@ def db_connect():
     # 抓取批次：日报头部要用「这批条目来自哪次 fetch」的统计，不是最近一次
     conn.execute("""CREATE TABLE IF NOT EXISTS batches(
         id TEXT PRIMARY KEY, at TEXT, meta TEXT)""")
+    # 独立游戏板块独立一张表：不往 items 里塞，否则 r/a/n 那套评分和 AI 主题
+    # 过滤会被游戏条目污染，去重口径也会打架。
+    conn.execute("""CREATE TABLE IF NOT EXISTS games(
+        id TEXT PRIMARY KEY,
+        name_key TEXT, title TEXT, developer TEXT,
+        url TEXT, source TEXT, lang TEXT, weight INTEGER,
+        published TEXT, first_seen TEXT, excerpt TEXT,
+        price TEXT DEFAULT '', platforms TEXT DEFAULT '',
+        reviewed_at TEXT, batch TEXT,
+        summary TEXT DEFAULT '', why TEXT DEFAULT '', title_zh TEXT DEFAULT '',
+        w INTEGER DEFAULT 0, o INTEGER DEFAULT 0, n INTEGER DEFAULT 0,
+        total INTEGER DEFAULT 0, tier TEXT DEFAULT '')""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_gname ON games(name_key)")
+    gcols = [r[1] for r in conn.execute("PRAGMA table_info(games)")]
+    for name, decl in (("event_key", "TEXT DEFAULT ''"),
+                       ("first_reviewed_at", "TEXT")):
+        if name not in gcols:
+            conn.execute("ALTER TABLE games ADD COLUMN %s %s" % (name, decl))
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ievent ON items(event_key)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_gevent ON games(event_key)")
     conn.commit()
     return conn
 
@@ -475,6 +594,125 @@ def _star_grown(old, new):
     if old <= 0 or new <= 0:
         return False
     return new >= old * STAR_GROWTH and new - old >= STAR_MIN_GAIN
+
+
+def is_game_seen(conn, key, nkey, days=45):
+    """独立游戏板块的去重：同样只有评审过（reviewed_at 非空）才算看过。
+
+    额外按 name_key 兜一层：媒体文章和浏览器渠道的条目没有开发者，同一款
+    游戏在 itch 和媒体各出现一次时 id 不同，靠游戏名把它们合并。
+    """
+    if conn.execute("SELECT 1 FROM games WHERE id=? AND reviewed_at IS NOT NULL"
+                    " LIMIT 1", (key,)).fetchone():
+        return True
+    if not nkey:
+        return False
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    return conn.execute(
+        "SELECT 1 FROM games WHERE name_key=? AND reviewed_at IS NOT NULL"
+        " AND first_seen>? LIMIT 1", (nkey, cutoff)).fetchone() is not None
+
+
+EVENT_DAYS = 180  # 事件指纹的跨期窗口：同一件事隔半年以上再被报道不算重复
+
+
+def _earlier_day(stamp, day, window):
+    """stamp（ISO 时间串）是否落在 day 之前且在窗口内；是则返回日期，否则空串。
+
+    只认「严格更早」：同一天内重跑（补跑）时 reviewed_at 就是今天，不能算重复。
+    """
+    if not stamp:
+        return ""
+    try:
+        delta = (datetime.strptime(day, "%Y-%m-%d")
+                 - datetime.strptime(stamp[:10], "%Y-%m-%d")).days
+    except ValueError:
+        return ""
+    return stamp[:10] if 0 < delta <= window else ""
+
+
+def check_cross_issue(conn, reviewed, games_reviewed, day, window=EVENT_DAYS):
+    """跨期重复检查。返回 (缺 event_key 的条目, 冲突列表)。
+
+    三类问题：
+      - 缺 key：scored.json 里每条都要写 event_key，否则跨期去重对它失效。
+      - 事件级冲突：库里更早一期已有条目用了同一个 event_key。同一件事换家媒体
+        报道时 id 不同，fetch 的 is_seen 抓不到，只有 event_key 能抓住。
+      - 同链接冲突：同一个 id 在更早一期已经发过。浏览器渠道的条目是手写进
+        scored.json 的，绕过 fetch 的 is_seen，render 才补行进库——不查这一层，
+        同一个 Reddit 帖子能每期都出现。
+    同期内两条共用一个 event_key 也算冲突：那说明该合并成一条。
+    """
+    missing, conflicts = [], []
+    cols = "id,title_zh,title,url,first_reviewed_at,reviewed_at"
+    for table, rows, label in (("items", reviewed, "主板块"),
+                               ("games", games_reviewed, "独立游戏")):
+        seen_here = {}
+        for sid, rv in rows.items():
+            ek = rv.get("event_key") or ""
+            title = (rv.get("title_zh") or rv.get("title") or "")[:40]
+            if not ek:
+                missing.append((label, sid, title))
+                continue
+            if ek in seen_here:
+                conflicts.append({
+                    "kind": "同期内重复", "board": label, "event_key": ek,
+                    "title": title, "url": rv.get("url", ""),
+                    "other_title": seen_here[ek][1], "other_day": day,
+                    "other_url": seen_here[ek][2]})
+            else:
+                seen_here[ek] = (sid, title, rv.get("url", ""))
+            if rv.get("event_repeat"):
+                continue  # 有意重报（后续进展），写清理由就放行
+            for r in conn.execute(
+                    "SELECT %s FROM %s WHERE event_key=? AND id!=?"
+                    " AND reviewed_at IS NOT NULL" % (cols, table), (ek, sid)):
+                d = _earlier_day(r[4] or r[5], day, window)
+                if d:
+                    conflicts.append({
+                        "kind": "事件已发过", "board": label, "event_key": ek,
+                        "title": title, "url": rv.get("url", ""),
+                        "other_title": (r[1] or r[2] or "")[:40],
+                        "other_day": d, "other_url": r[3] or ""})
+            r = conn.execute("SELECT %s FROM %s WHERE id=?" % (cols, table),
+                             (sid,)).fetchone()
+            if r:
+                d = _earlier_day(r[4] or r[5], day, window)
+                if d:
+                    conflicts.append({
+                        "kind": "同链接已发过", "board": label, "event_key": ek,
+                        "title": title, "url": rv.get("url", ""),
+                        "other_title": (r[1] or r[2] or "")[:40],
+                        "other_day": d, "other_url": r[3] or ""})
+    return missing, conflicts
+
+
+def print_cross_issue(missing, conflicts):
+    if missing:
+        print("✗ 缺 event_key（%d 条），跨期去重对它们失效：" % len(missing))
+        for label, sid, title in missing:
+            print("   [%s] %s  %s" % (label, sid, title))
+    if conflicts:
+        print("✗ 跨期重复（%d 处）：" % len(conflicts))
+        for c in conflicts:
+            print("   [%s · %s] %s" % (c["board"], c["kind"], c["event_key"]))
+            print("      本期：%s" % c["title"])
+            print("      已发：%s（%s）" % (c["other_title"], c["other_day"]))
+            print("      本期链接：%s" % c["url"])
+            print("      已发链接：%s" % c["other_url"])
+
+
+def dominant_game_batch(conn, ids):
+    """这批游戏里占多数的抓取批次，逻辑同 dominant_batch。"""
+    ids = [i for i in ids if i]
+    if not ids:
+        return ""
+    marks = ",".join("?" * len(ids))
+    row = conn.execute(
+        "SELECT batch, COUNT(*) FROM games WHERE id IN (%s)"
+        " AND batch IS NOT NULL AND batch != ''"
+        " GROUP BY batch ORDER BY COUNT(*) DESC LIMIT 1" % marks, ids).fetchone()
+    return row[0] if row else ""
 
 
 # ---------------------------------------------------------------- fetch
@@ -604,6 +842,114 @@ def cmd_fetch(args):
         print("提示: 候选偏多，可减小 --days 再跑")
 
 
+# ---------------------------------------------------------------- games fetch
+
+def cmd_games_fetch(args):
+    """独立游戏板块的抓取。
+
+    和主板块 fetch 的区别：不做 AI 关键词过滤，也不做游戏词过滤——这个板块
+    收的就是游戏本身，收不收由你按 references/独立游戏.md 判，不靠源配置。
+    """
+    PARTIAL_ERRORS.clear()
+    sources = json.load(open(GAME_CONFIG, encoding="utf-8"))["sources"]
+    conn = db_connect()
+    now = datetime.now()
+    batch_id = "games:" + now.isoformat(timespec="seconds")
+    cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
+
+    raw_total = 0
+    kept = []
+    stats = []
+    errors = []
+    skipped_seen = 0
+
+    for src in sources:
+        fetcher = GAME_FETCHERS.get(src["type"])
+        if not fetcher:
+            continue
+        try:
+            items = fetcher(src, args.days)
+        except Exception as exc:
+            print("  [失败] %-18s %s" % (src["name"], exc))
+            errors.append({"source": src["name"], "error": str(exc)})
+            stats.append({"source": src["name"], "fetched": 0, "new": 0,
+                          "error": str(exc)})
+            continue
+
+        got = 0
+        for it in items:
+            raw_total += 1
+            title = it["title"]
+            if not title or not it["url"]:
+                continue
+            pub = parse_date(it["published"])
+            if pub and pub < cutoff:
+                continue
+            developer = it.get("developer", "")
+            key = game_id(title, developer, it["url"])
+            nkey = norm_name(title)
+            if not args.ignore_seen and is_game_seen(conn, key, nkey):
+                skipped_seen += 1
+                continue
+            url = canon_url(it["url"])
+            published = pub.strftime("%Y-%m-%d") if pub else ""
+            kept.append({
+                "id": key, "title": title, "url": url, "developer": developer,
+                "source": it["source"], "lang": it["lang"], "weight": it["weight"],
+                "published": published, "excerpt": it["excerpt"],
+                "price": it.get("price", ""), "platforms": it.get("platforms", ""),
+            })
+            got += 1
+            conn.execute(
+                "INSERT OR IGNORE INTO games(id,name_key,title,developer,url,source,"
+                "lang,weight,published,first_seen,excerpt,price,platforms)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (key, nkey, title, developer, url, it["source"], it["lang"],
+                 it["weight"], published, now.isoformat(timespec="seconds"),
+                 it["excerpt"], it.get("price", ""), it.get("platforms", "")))
+            # 重新抓到的要更新批次，否则报告头部会指向更早那次
+            conn.execute("UPDATE games SET batch=? WHERE id=?", (batch_id, key))
+        conn.commit()
+        parts = [p for p in PARTIAL_ERRORS if p["source"] == src["name"]]
+        errors.extend(parts)
+        stats.append({"source": src["name"], "fetched": len(items), "new": got,
+                      "query_errors": len(parts),
+                      "partial": parts[0]["error"][:150] if parts else ""})
+        tail = "，%d 条查询失败" % len(parts) if parts else ""
+        print("  %-18s 抓到 %3d 条，候选 %3d 条%s" % (src["name"], len(items), got, tail))
+
+    # 本次运行内去重：同 id 或同名只留一条
+    dedup, seen_id, seen_n = [], set(), set()
+    for it in kept:
+        nkey = norm_name(it["title"])[:40]
+        if it["id"] in seen_id or (nkey and nkey in seen_n):
+            continue
+        seen_id.add(it["id"])
+        if nkey:
+            seen_n.add(nkey)
+        dedup.append(it)
+
+    dedup.sort(key=lambda x: (x["published"], x["weight"]), reverse=True)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(GAME_CANDIDATES, "w", encoding="utf-8") as fh:
+        for it in dedup:
+            fh.write(json.dumps(it, ensure_ascii=False) + "\n")
+
+    meta = {"at": now.strftime("%Y-%m-%d %H:%M"), "days": args.days,
+            "batch": batch_id, "raw": raw_total, "kept": len(dedup),
+            "skipped_seen": skipped_seen, "sources": stats, "errors": errors}
+    json.dump(meta, open(GAME_RUN, "w", encoding="utf-8"),
+              ensure_ascii=False, indent=2)
+    conn.execute("INSERT OR REPLACE INTO batches(id,at,meta) VALUES(?,?,?)",
+                 (batch_id, meta["at"], json.dumps(meta, ensure_ascii=False)))
+    conn.commit()
+
+    print("\n原始 %d 条 -> 去重后候选 %d 条" % (raw_total, len(dedup)))
+    if skipped_seen:
+        print("已跳过库里评审过的 %d 条" % skipped_seen)
+    print("候选文件: %s" % GAME_CANDIDATES)
+
+
 # ---------------------------------------------------------------- render
 
 def total_score(entry, weight):
@@ -684,7 +1030,9 @@ def build_report(args):
                          "weight": weight, "published": published,
                          "summary": e.get("summary", ""), "why": e.get("why", ""),
                          "title_zh": (e.get("title_zh") or "").strip(),
-                         "topic": e.get("topic", "tech")}
+                         "topic": e.get("topic", "tech"),
+                         "event_key": norm_event(e.get("event_key")),
+                         "event_repeat": (e.get("event_repeat") or "").strip()}
         if num(e.get("r")) <= 0:
             continue  # 只蹭 AI 词，不进结果
         total = total_score(e, weight)
@@ -749,6 +1097,119 @@ def build_report(args):
             "health": health, "conn": conn}
 
 
+def game_total(entry):
+    """独立游戏板块总分：借鉴价值 ×2 + 时效，满分 9。
+
+    原创度 o 只作门槛（o=0 是套模板/换皮，直接丢），和主板块的 r 一样不计分。
+    """
+    return 2 * num(entry.get("w")) + num(entry.get("n"))
+
+
+def load_game_candidates():
+    rows = {}
+    if not os.path.exists(GAME_CANDIDATES):
+        return rows
+    for line in open(GAME_CANDIDATES, encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            it = json.loads(line)
+        except Exception:
+            continue
+        if it.get("id"):
+            rows[it["id"]] = it
+    return rows
+
+
+def build_games(args):
+    """独立游戏板块：games_scored.json + games 表对账成渲染模型。
+
+    板块没跑过（没有 games_scored.json）时返回空模型，主报告照常出。
+    """
+    empty = {"items": [], "reviewed": {}, "meta": {}}
+    path = getattr(args, "games_scored", GAME_SCORED)
+    if not path or not os.path.exists(path):
+        return empty
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        return empty
+    entries = data.get("items", data) if isinstance(data, dict) else data
+
+    conn = db_connect()
+    db_rows = {r[0]: r for r in conn.execute(
+        "SELECT id,title,developer,url,source,weight,published,price,platforms"
+        " FROM games")}
+    rows = load_game_candidates()
+
+    items = []
+    reviewed = {}
+    for e in entries:
+        row = db_rows.get(e.get("id"))
+        if row:
+            _, title, developer, url, source, weight, published, price, platforms = row
+        else:
+            # 库 → 本次候选 → 手写条目自带字段（浏览器渠道）
+            src = rows.get(e.get("id")) or e
+            title = src.get("title", "")
+            developer = src.get("developer", "")
+            url = src.get("url", "")
+            source = src.get("source", "手动")
+            weight = src.get("weight", 1)
+            published = src.get("published", "")
+            price = src.get("price", "")
+            platforms = src.get("platforms", "")
+        if not title:
+            continue
+        d = parse_date(published)
+        published = d.strftime("%Y-%m-%d") if d else published
+        sid = e.get("id") or game_id(title, developer, url)
+        reviewed[sid] = {"title": title, "url": url, "source": source,
+                         "developer": developer, "weight": num(weight),
+                         "published": published, "price": price,
+                         "platforms": platforms,
+                         "summary": e.get("summary", ""), "why": e.get("why", ""),
+                         "title_zh": (e.get("title_zh") or "").strip(),
+                         "w": num(e.get("w")), "o": num(e.get("o")),
+                         "n": num(e.get("n")),
+                         "event_key": norm_event(e.get("event_key")),
+                         "event_repeat": (e.get("event_repeat") or "").strip()}
+        if num(e.get("w")) <= 0 or num(e.get("o")) <= 0:
+            continue  # 没有可借鉴的东西，或只是套模板
+        items.append({"title": (e.get("title_zh") or "").strip() or title,
+                      "title_raw": title, "url": url, "source": source,
+                      "developer": developer, "published": published,
+                      "price": price, "platforms": platforms,
+                      "summary": e.get("summary", ""), "why": e.get("why", ""),
+                      "total": game_total(e), "id": sid,
+                      "w": num(e.get("w")), "o": num(e.get("o")),
+                      "n": num(e.get("n")), "weight": num(weight),
+                      "tier": "game"})
+
+    items.sort(key=lambda x: -x["total"])
+    top = num(getattr(args, "games_top", GAMES_TOP), GAMES_TOP)
+    if top > 0:
+        items = items[:top]
+
+    meta = {}
+    if os.path.exists(GAME_RUN):
+        try:
+            meta = json.load(open(GAME_RUN, encoding="utf-8"))
+        except Exception:
+            meta = {}
+    bid = dominant_game_batch(conn, reviewed.keys())
+    if bid:
+        row = conn.execute("SELECT meta FROM batches WHERE id=?", (bid,)).fetchone()
+        if row:
+            try:
+                meta = json.loads(row[0])
+            except Exception:
+                pass
+    conn.close()
+    return {"items": items, "reviewed": reviewed, "meta": meta}
+
+
 def write_markdown(model, path):
     day, meta = model["day"], model["meta"]
     lines = ["# AI 游戏雷达 · %s" % day, ""]
@@ -782,6 +1243,21 @@ def write_markdown(model, path):
             out += ["为什么值得看：%s" % x["why"], ""]
         return out
 
+    def game_entry_md(x, num):
+        bits = [x["developer"] or x["source"]]
+        if x["platforms"]:
+            bits.append(x["platforms"])
+        if x["price"]:
+            bits.append(x["price"])
+        bits.append(x["published"] or "无日期")
+        out = ["### %d. %s" % (num, x["title"]), "",
+               "%s · [原文](%s)" % (" · ".join(bits), x["url"]), ""]
+        if x["summary"]:
+            out += ["一句话：%s" % x["summary"], ""]
+        if x["why"]:
+            out += ["借鉴点：%s" % x["why"], ""]
+        return out
+
     lines.append("## 必看")
     lines.append("")
     if model["must"]:
@@ -808,6 +1284,16 @@ def write_markdown(model, path):
             one = " — %s" % x["summary"] if x["summary"] else ""
             lines.append("- [%s](%s) · %s%s" % (x["title"], x["url"], x["source"], one))
         lines.append("")
+
+    games = model.get("games") or []
+    if games:
+        lines.append("## 独立游戏 · 拓宽视野")
+        lines.append("")
+        lines.append("> 收作品和它的做法，不是游戏推荐榜。"
+                     "总分 = 2×借鉴价值 + 时效，满分 9。")
+        lines.append("")
+        for i, x in enumerate(games, 1):
+            lines += game_entry_md(x, i)
 
     if model["backlog"]:
         lines.append("## 补课（手动补充，不限时间窗）")
@@ -929,6 +1415,49 @@ def row_html(x):
     return out
 
 
+def game_mini_html(x):
+    """游戏行的迷你评分条：两段按 2w : n 分配，总长对应满分 9。"""
+    parts = (2 * num(x.get("w")), num(x.get("n")))
+    segs = "".join('<i style="flex:%d 0 0"></i>' % v for v in parts)
+    return ('<span class="mini" title="借鉴 %d · 时效 %d">%s</span>'
+            % (num(x.get("w")), num(x.get("n")), segs))
+
+
+def game_row_html(x):
+    """独立游戏：复用分类行的折叠结构，meta 行换成开发者 / 平台 / 价格。"""
+    bits = [x["developer"] or x["source"]]
+    if x["platforms"]:
+        bits.append(x["platforms"])
+    if x["price"]:
+        bits.append(x["price"])
+    bits.append(x["published"] or "无日期")
+    out = ['      <article class="row" %s data-open="0">' % item_attrs(x),
+           '        <div class="row-head">',
+           '          <h3><a href="%s" target="_blank" rel="noopener noreferrer">%s</a></h3>'
+           % (safe_href(x["url"]), esc(x["title"])),
+           '          <p class="meta"><span>%s</span></p>' % esc(" · ".join(bits)),
+           '          <span class="row-side">%s'
+           '<span class="total" title="总分"><b>%d</b></span>'
+           '<button class="row-toggle" type="button" aria-expanded="false" '
+           'aria-label="展开详情">'
+           '<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+           'stroke-width="1.6" aria-hidden="true"><path d="M4 6.5 8 10.5l4-4" '
+           'stroke-linecap="round" stroke-linejoin="round"/></svg></button></span>'
+           % (game_mini_html(x), num(x.get("total"))),
+           '        </div>',
+           '        <div class="row-body" hidden>']
+    if x["summary"]:
+        out.append('          <p class="summary">%s</p>' % esc(x["summary"]))
+    if x["why"]:
+        out.append('          <p class="why"><b>借鉴点</b>'
+                   '<span>%s</span></p>' % esc(x["why"]))
+    out += ['          <a class="ext" href="%s" target="_blank" rel="noopener noreferrer">'
+            '打开原文 →</a>' % safe_href(x["url"]),
+            '        </div>',
+            '      </article>']
+    return out
+
+
 def brief_html(x):
     """速览：单行密集列表。"""
     return ['        <li %s><a class="t" href="%s" target="_blank" '
@@ -973,6 +1502,9 @@ def render_html(model, path):
             nav.append(("s-%s" % topic, name.split("（")[0], len(group)))
     if model["brief"]:
         nav.append(("s-brief", "速览", len(model["brief"])))
+    games = model.get("games") or []
+    if games:
+        nav.append(("s-games", "独立游戏", len(games)))
     if model["backlog"]:
         nav.append(("s-backlog", "补课", len(model["backlog"])))
     if model["health"]:
@@ -1031,6 +1563,12 @@ def render_html(model, path):
                              [line for x in model["brief"] for line in brief_html(x)] +
                              ['        </ul>'])
 
+    if games:
+        inner = ['        <p class="sec-note">收作品和它的做法，不是游戏推荐榜。'
+                 '总分 = 2×借鉴价值 + 时效，满分 9。</p>']
+        inner += [line for x in games for line in game_row_html(x)]
+        body += section_html("s-games", "独立游戏 · 拓宽视野", len(games), inner)
+
     if model["backlog"]:
         body += section_html("s-backlog", "补课（手动补充，不限时间窗）",
                              len(model["backlog"]),
@@ -1059,6 +1597,27 @@ def render_html(model, path):
 
 def cmd_render(args):
     model = build_report(args)
+    games = build_games(args)
+    model["games"] = games["items"]
+    # 游戏板块的源失败也要进「源健康」：硬规则说源挂了要告诉用户，只看主板块的
+    # run.json 会让 itch / indienova 挂掉时静默无声。源名前加板块标记——
+    # indienova 主板块和游戏板块各订阅了一份，同名分不清是哪条挂了。
+    for e in games["meta"].get("errors", []):
+        model["health"].append(("独立游戏 · " + str(e.get("source", "未知")),
+                                {"last_error": str(e.get("error", ""))[:150]}))
+    # 跨期重复闸门：必须在写文件之前查，否则拦下来也已经把报告写坏了。
+    missing, conflicts = check_cross_issue(
+        model["conn"], model["reviewed"], games["reviewed"], model["day"],
+        getattr(args, "event_days", EVENT_DAYS))
+    if missing or conflicts:
+        print_cross_issue(missing, conflicts)
+        if not getattr(args, "allow_event_dup", False):
+            print("\n已中止：没有写任何文件，也没有改库。")
+            print("处理方式：从 scored.json 里删掉重复条目；确实要重报的后续进展，"
+                  "给那条写 \"event_repeat\": \"重报理由\"。")
+            print("原样发布加 --allow-event-dup。")
+            sys.exit(1)
+        print("\n--allow-event-dup 已生效，原样发布。\n")
     os.makedirs(OUT_DIR, exist_ok=True)
     path = args.out or os.path.join(OUT_DIR, "%s.md" % model["day"])
     write_markdown(model, path)
@@ -1073,13 +1632,16 @@ def cmd_render(args):
         # 手写进 scored.json 的条目（浏览器渠道）在 items 里没有行，先补一行
         conn.execute(
             "INSERT OR IGNORE INTO items(id,title_key,title,url,source,lang,weight,"
-            "published,first_seen,kind,reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,'',?)",
+            "published,first_seen,kind,reviewed_at,event_key,first_reviewed_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,'',?,?,?)",
             (sid, title_key(rv["title"]), rv["title"], rv["url"], rv["source"],
-             "zh", rv["weight"], rv["published"], now, now))
+             "zh", rv["weight"], rv["published"], now, now,
+             rv.get("event_key", ""), now))
         conn.execute(
-            "UPDATE items SET reviewed_at=?,summary=?,why=?,title_zh=?,topic=?"
-            " WHERE id=?",
-            (now, rv["summary"], rv["why"], rv["title_zh"], rv["topic"], sid))
+            "UPDATE items SET reviewed_at=?,summary=?,why=?,title_zh=?,topic=?,"
+            "event_key=? WHERE id=?",
+            (now, rv["summary"], rv["why"], rv["title_zh"], rv["topic"],
+             rv.get("event_key", ""), sid))
     for x in items + backlog:
         conn.execute("UPDATE items SET pushed_at=?,tier=?,total=? WHERE id=?",
                      (now, x["tier"], x["total"], x["id"]))
@@ -1094,13 +1656,30 @@ def cmd_render(args):
         [(day, x["id"], x["topic"], x["source"], x["r"], x["a"], x["n"],
           x["weight"], x["total"], x["tier"], x["title"])
          for x in items + backlog])
+    # 独立游戏板块：评审过的（含 w=0 / o=0 丢掉的）都要标记，否则天天回来重打一遍分
+    for sid, rv in games["reviewed"].items():
+        conn.execute(
+            "INSERT OR IGNORE INTO games(id,name_key,title,developer,url,source,"
+            "lang,weight,published,first_seen,reviewed_at,event_key,"
+            "first_reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, norm_name(rv["title"]), rv["title"], rv["developer"], rv["url"],
+             rv["source"], "zh", rv["weight"], rv["published"], now, now,
+             rv.get("event_key", ""), now))
+        conn.execute(
+            "UPDATE games SET reviewed_at=?,summary=?,why=?,title_zh=?,"
+            "w=?,o=?,n=?,total=?,event_key=? WHERE id=?",
+            (now, rv["summary"], rv["why"], rv["title_zh"], rv["w"], rv["o"],
+             rv["n"], game_total(rv), rv.get("event_key", ""), sid))
+    for x in games["items"]:
+        conn.execute("UPDATE games SET tier=? WHERE id=?", ("game", x["id"]))
     conn.commit()
 
     print("日报已生成: %s" % path)
     if html_path:
         print("HTML 版: %s" % html_path)
-    print("必看 %d / 分类 %d / 速览 %d"
-          % (len(model["must"]), len(model["mid"]), len(model["brief"])))
+    print("必看 %d / 分类 %d / 速览 %d / 独立游戏 %d"
+          % (len(model["must"]), len(model["mid"]), len(model["brief"]),
+             len(games["items"])))
 
 
 # ---------------------------------------------------------------- 资料库查询
@@ -1192,6 +1771,60 @@ def cmd_paths(args):
     print("  数据  %s" % DATA_DIR)
     print("  库    %s" % DB)
     print("  日报  %s" % OUT_DIR)
+    print("  游戏候选  %s" % GAME_CANDIDATES)
+    print("  游戏评分  %s" % GAME_SCORED)
+
+
+def cmd_events(args):
+    """查 / 回填事件指纹。
+
+    打分前先跑一遍：已经发过的事件在库里用的是哪个 key，新条目必须沿用同一个
+    key，否则跨期去重失效（`pillowfort` 和 `google-pillowfort` 会被当成两件事）。
+    --apply 给存量条目一次性补 key。
+    """
+    conn = db_connect()
+    if args.apply:
+        try:
+            data = json.load(open(args.apply, encoding="utf-8"))
+        except Exception as e:
+            print("读不到 %s：%s" % (args.apply, e))
+            return
+        n = 0
+        for table in ("items", "games"):
+            for sid, val in (data.get(table) or {}).items():
+                if isinstance(val, str):
+                    val = {"event_key": val}
+                ek = norm_event(val.get("event_key"))
+                if not ek:
+                    continue
+                first = (val.get("first_reviewed_at") or "").strip()
+                if first:
+                    cur = conn.execute(
+                        "UPDATE %s SET event_key=?,first_reviewed_at=? WHERE id=?"
+                        % table, (ek, first, sid))
+                else:
+                    cur = conn.execute(
+                        "UPDATE %s SET event_key=? WHERE id=?" % table, (ek, sid))
+                n += cur.rowcount
+        conn.commit()
+        print("已回填 %d 条" % n)
+        return
+
+    for table, label in (("items", "主板块"), ("games", "独立游戏")):
+        where = "reviewed_at IS NOT NULL"
+        if args.missing:
+            where += " AND (event_key IS NULL OR event_key='')"
+        rows = conn.execute(
+            "SELECT id,event_key,title_zh,title,url,"
+            "COALESCE(NULLIF(first_reviewed_at,''),reviewed_at)"
+            " FROM %s WHERE %s ORDER BY 6 DESC LIMIT ?" % (table, where),
+            (args.limit,)).fetchall()
+        print("\n[%s] %d 条" % (label, len(rows)))
+        for r in rows:
+            print("  %s  %-32s %s" % ((r[5] or "")[:10], r[1] or "(无 key)",
+                                      (r[2] or r[3] or "")[:44]))
+            if args.url:
+                print("      %s  %s" % (r[0], r[4] or ""))
 
 
 def main():
@@ -1214,7 +1847,24 @@ def main():
     r.add_argument("--must", type=int, default=7, help="必看门槛（满分 11）")
     r.add_argument("--mid", type=int, default=5, help="进分类列表门槛")
     r.add_argument("--no-html", action="store_true", help="只出 Markdown，不合成 HTML")
+    r.add_argument("--games-scored", default=GAME_SCORED,
+                   help="独立游戏板块的评分文件")
+    r.add_argument("--games-top", type=int, default=GAMES_TOP,
+                   help="独立游戏每期最多几条")
+    r.add_argument("--allow-event-dup", action="store_true",
+                   help="跨期重复也照发（默认拦截）")
+    r.add_argument("--event-days", type=int, default=EVENT_DAYS,
+                   help="事件指纹的跨期去重窗口（天）")
     r.set_defaults(func=cmd_render)
+
+    e = sub.add_parser("events", help="查 / 回填事件指纹（跨期去重用）")
+    e.add_argument("--limit", type=int, default=80)
+    e.add_argument("--missing", action="store_true",
+                   help="只看还没写 event_key 的")
+    e.add_argument("--url", action="store_true", help="连 id 和原文链接一起列")
+    e.add_argument("--apply", default="",
+                   help="回填文件：{\"items\":{id:{event_key,first_reviewed_at}}}")
+    e.set_defaults(func=cmd_events)
 
     s = sub.add_parser("search", help="查资料库")
     s.add_argument("query", nargs="?", default="", help="关键词，留空则按条件列出")
@@ -1225,6 +1875,14 @@ def main():
     s.add_argument("--limit", type=int, default=30)
     s.add_argument("--all", action="store_true", help="连未评审的条目一起查")
     s.set_defaults(func=cmd_search)
+
+    g = sub.add_parser("games", help="独立游戏板块")
+    gsub = g.add_subparsers(dest="gcmd", required=True)
+    gf = gsub.add_parser("fetch", help="抓取独立游戏候选")
+    gf.add_argument("--days", type=int, default=7)
+    gf.add_argument("--ignore-seen", action="store_true",
+                    help="忽略库里已评审的记录，全量重抓")
+    gf.set_defaults(func=cmd_games_fetch)
 
     t = sub.add_parser("trend", help="看历史评分趋势")
     t.add_argument("--last", type=int, default=12, help="最近几期")

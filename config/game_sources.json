@@ -1,0 +1,25 @@
+{
+  "sources": [
+    {
+      "name": "itch.io 新游",
+      "type": "itch",
+      "lang": "en",
+      "weight": 2,
+      "url": "https://itch.io/games/new-and-popular.xml"
+    },
+    {
+      "name": "itch.io Indie",
+      "type": "itch",
+      "lang": "en",
+      "weight": 1,
+      "url": "https://itch.io/games/tag-indie.xml"
+    },
+    {
+      "name": "indienova",
+      "type": "rss",
+      "lang": "zh",
+      "weight": 1,
+      "url": "https://indienova.com/feed/"
+    }
+  ]
+}
